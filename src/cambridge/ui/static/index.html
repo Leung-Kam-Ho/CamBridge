@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CamBridge — Multi-Camera Recorder</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #263245;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--green); }
+    .dot.rec { background: var(--red); animation: pulse 1s infinite; }
+    .dot.err { background: var(--red); }
+    .dot.warn { background: var(--amber); }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    label.toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    input[type="text"] {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 0.85rem;
+      width: 170px;
+    }
+    button.rec-btn {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 18px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      color: #fff;
+      background: var(--red);
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+    button.rec-btn.active { background: #475569; }
+    button.rec-btn:hover { opacity: 0.92; }
+    button.rec-btn:active { transform: scale(0.98); }
+
+    main { padding: 18px 20px; max-width: 1680px; margin: 0 auto; }
+
+    .cam-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    .cam-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .cam-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.88rem;
+    }
+    .cam-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .cam-topic { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; color: var(--muted); }
+    .cam-preview {
+      position: relative;
+      background: #020617;
+      aspect-ratio: 16 / 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .cam-preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .cam-error {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.9);
+      color: #fca5a5;
+      padding: 16px;
+      font-size: 0.84rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+    }
+    .cam-stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--panel-2);
+      font-size: 0.78rem;
+    }
+    .stat-label { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }
+
+    .sessions {
+      margin-top: 22px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .sessions h2 { font-size: 0.92rem; margin-bottom: 10px; color: var(--muted); font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.77rem; }
+    .hint { font-size: 0.75rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>CamBridge</span>
+      <span class="pill" id="machine-pill"><span class="dot ok"></span><span id="machine-id">connecting...</span></span>
+      <span class="pill" id="clock-pill"><span class="dot ok"></span><span id="clock-info">Clock: 0.0 ms</span></span>
+      <span class="pill" id="rec-pill"><span class="dot" id="rec-dot"></span><span id="rec-status">Idle</span></span>
+    </div>
+
+    <div class="controls">
+      <input type="text" id="session-input" placeholder="Optional session name" />
+      <label class="toggle"><input type="checkbox" id="chk-mcap" checked /> MCAP</label>
+      <label class="toggle"><input type="checkbox" id="chk-mp4" /> MP4 + JSONL</label>
+      <button id="rec-btn" class="rec-btn" onclick="toggleRecording()">● Start Recording [R]</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="cam-grid" id="cam-grid"></div>
+
+    <section class="sessions">
+      <h2>Recorded Sessions <span class="hint">(press R to start/stop)</span></h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Session ID</th>
+            <th>Duration</th>
+            <th>Frames</th>
+            <th>Dropped</th>
+            <th>Output</th>
+          </tr>
+        </thead>
+        <tbody id="sessions-body">
+          <tr><td colspan="5" style="color: var(--muted)">No recordings yet in this run.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    let isRecording = false;
+    let initializedCheckboxes = false;
+    const mountedCameras = new Set();
+
+    function ensureCameraCards(cameras) {
+      const grid = document.getElementById("cam-grid");
+      for (const cam of cameras) {
+        if (mountedCameras.has(cam.camera_id)) continue;
+        mountedCameras.add(cam.camera_id);
+
+        const card = document.createElement("div");
+        card.className = "cam-card";
+        card.id = `card-${cam.camera_id}`;
+        card.innerHTML = `
+          <div class="cam-header">
+            <div class="cam-title">
+              <span class="dot" id="dot-${cam.camera_id}"></span>
+              <span>${cam.name}</span>
+              <span class="pill">${cam.width}x${cam.height} ${cam.codec.toUpperCase()}</span>
+            </div>
+            <span class="cam-topic">${cam.topic}</span>
+          </div>
+          <div class="cam-preview">
+            <img src="/api/cameras/${cam.camera_id}/mjpeg" alt="${cam.name}" />
+            <div class="cam-error" id="err-${cam.camera_id}" style="display:none"></div>
+          </div>
+          <div class="cam-stats">
+            <div><div class="stat-label">FPS</div><div class="stat-val" id="fps-${cam.camera_id}">0.0 / ${cam.target_fps}</div></div>
+            <div><div class="stat-label">Frames</div><div class="stat-val" id="cnt-${cam.camera_id}">0</div></div>
+            <div><div class="stat-label">Drop Rate</div><div class="stat-val" id="drp-${cam.camera_id}">0.0%</div></div>
+            <div><div class="stat-label">Bandwidth</div><div class="stat-val" id="bw-${cam.camera_id}">0.0 Mbps</div></div>
+          </div>
+        `;
+        grid.appendChild(card);
+      }
+    }
+
+    function applySnapshot(data) {
+      document.getElementById("machine-id").textContent = `${data.machine_id} (${data.mode})`;
+      document.getElementById("clock-info").textContent = `Clock: ${data.clock.offset_ms.toFixed(1)} ms`;
+
+      if (!initializedCheckboxes) {
+        document.getElementById("chk-mcap").checked = Boolean(data.recording.write_mcap);
+        document.getElementById("chk-mp4").checked = Boolean(data.recording.write_mp4);
+        initializedCheckboxes = true;
+      }
+
+      isRecording = Boolean(data.recording.active);
+      const recBtn = document.getElementById("rec-btn");
+      const recDot = document.getElementById("rec-dot");
+      const recStatus = document.getElementById("rec-status");
+
+      if (isRecording) {
+        recBtn.textContent = "■ Stop Recording [R]";
+        recBtn.classList.add("active");
+        recDot.className = "dot rec";
+        recStatus.textContent = `REC ${data.recording.elapsed_s.toFixed(1)}s • ${data.recording.frames_written} frames`;
+      } else {
+        recBtn.textContent = "● Start Recording [R]";
+        recBtn.classList.remove("active");
+        recDot.className = "dot";
+        recStatus.textContent = "Idle";
+      }
+
+      ensureCameraCards(data.cameras);
+      for (const cam of data.cameras) {
+        const dot = document.getElementById(`dot-${cam.camera_id}`);
+        if (dot) {
+          dot.className = "dot " + (cam.status === "recording" ? "rec" : cam.status === "streaming" ? "ok" : cam.status === "error" ? "err" : "warn");
+        }
+        const errEl = document.getElementById(`err-${cam.camera_id}`);
+        if (errEl) {
+          if (cam.error) {
+            errEl.style.display = "flex";
+            errEl.textContent = cam.error;
+          } else {
+            errEl.style.display = "none";
+          }
+        }
+        document.getElementById(`fps-${cam.camera_id}`).textContent = `${cam.actual_fps.toFixed(1)} / ${cam.target_fps}`;
+        document.getElementById(`cnt-${cam.camera_id}`).textContent = `${cam.frames_captured}`;
+        document.getElementById(`drp-${cam.camera_id}`).textContent = `${cam.drop_rate_pct.toFixed(2)}% (${cam.frames_dropped})`;
+        document.getElementById(`bw-${cam.camera_id}`).textContent = `${cam.bandwidth_mbps.toFixed(1)} Mbps`;
+      }
+
+      const tbody = document.getElementById("sessions-body");
+      if (data.recent_sessions && data.recent_sessions.length > 0) {
+        tbody.innerHTML = data.recent_sessions.map(s => `
+          <tr>
+            <td class="mono">${s.session_id}</td>
+            <td>${s.duration_s.toFixed(2)}s</td>
+            <td>${s.frames_written}</td>
+            <td>${s.frames_dropped}</td>
+            <td class="mono">${s.mcap_path || s.session_dir}</td>
+          </tr>
+        `).join("");
+      }
+    }
+
+    async function toggleRecording() {
+      if (isRecording) {
+        await fetch("/api/recording/stop", { method: "POST" });
+      } else {
+        const sid = document.getElementById("session-input").value.trim() || null;
+        await fetch("/api/recording/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: sid,
+            write_mcap: document.getElementById("chk-mcap").checked,
+            write_mp4: document.getElementById("chk-mp4").checked,
+          }),
+        });
+      }
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+      if (e.key === "r" || e.key === "R") {
+        e.preventDefault();
+        toggleRecording();
+      }
+    });
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+      ws.onmessage = (ev) => applySnapshot(JSON.parse(ev.data));
+      ws.onclose = () => setTimeout(connectWS, 1000);
+    }
+
+    fetch("/api/status").then(r => r.json()).then(applySnapshot).catch(() => {});
+    connectWS();
+  </script>
+</body>
+</html>

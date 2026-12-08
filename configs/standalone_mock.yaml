@@ -1,0 +1,43 @@
+session_prefix: mock_session
+
+recording:
+  mode: standalone
+  output_dir: ./recordings
+  write_mcap: true
+  write_mp4: false
+  mcap_compression: none
+
+ui:
+  host: 127.0.0.1
+  port: 8080
+  preview_max_fps: 15.0
+
+machines:
+  - id: local
+    host: 127.0.0.1
+    storage_dir: ./recordings
+    cameras:
+      - id: cam_left
+        name: Left Wrist (Mock)
+        backend: mock
+        device_id: mock://0
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_right
+        name: Right Wrist (Mock)
+        backend: mock
+        device_id: mock://1
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_overhead
+        name: Overhead (Mock)
+        backend: mock
+        device_id: mock://2
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg

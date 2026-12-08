@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+recordings/
+*.mcap
+*.mp4
+*.mkv
+*.jsonl

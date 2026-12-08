@@ -1,0 +1,46 @@
+# Example Linux standalone configuration (3 USB cameras via native V4L2).
+# Run `uv run cambridge devices` to copy persistent `/dev/v4l/by-id/...` or `/dev/v4l/by-path/...` IDs.
+
+session_prefix: linux_capture
+
+recording:
+  mode: standalone
+  output_dir: ./recordings
+  write_mcap: true
+  write_mp4: false
+  mcap_compression: none
+
+ui:
+  host: 127.0.0.1
+  port: 8080
+  preview_max_fps: 15.0
+
+machines:
+  - id: linux_pc1
+    host: 127.0.0.1
+    storage_dir: ./recordings
+    cameras:
+      - id: cam_0
+        name: USB Camera 0
+        backend: v4l2
+        device_id: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:1:1.0-video-index0
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_1
+        name: USB Camera 1
+        backend: v4l2
+        device_id: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:2:1.0-video-index0
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_2
+        name: USB Camera 2
+        backend: v4l2
+        device_id: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg

@@ -1,0 +1,49 @@
+# Example macOS standalone configuration (3 USB cameras via native AVFoundation).
+# Run `uv run cambridge devices` to copy your cameras' persistent `device_id` (uniqueID).
+
+session_prefix: macos_capture
+
+recording:
+  mode: standalone
+  output_dir: ./recordings
+  write_mcap: true
+  write_mp4: true
+  mcap_compression: none
+
+ui:
+  host: 127.0.0.1
+  port: 8080
+  preview_max_fps: 15.0
+
+machines:
+  - id: mac_host
+    host: 127.0.0.1
+    storage_dir: ./recordings
+    cameras:
+      - id: cam_0
+        name: USB Camera 0
+        backend: avfoundation
+        # Replace with persistent uniqueID from `cambridge devices`:
+        device_id: null
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_1
+        name: USB Camera 1
+        backend: avfoundation
+        device_id: null
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg
+        enabled: false
+      - id: cam_2
+        name: USB Camera 2
+        backend: avfoundation
+        device_id: null
+        width: 1280
+        height: 720
+        fps: 30.0
+        pixel_format: mjpeg
+        enabled: false

@@ -1,0 +1,185 @@
+"""Pydantic YAML configuration models for CamBridge."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+PixelFormat = Literal["mjpeg", "h264", "auto"]
+BackendType = Literal["auto", "avfoundation", "v4l2", "mock"]
+RecordingMode = Literal["standalone", "distributed", "centralized"]
+McapCompression = Literal["none", "lz4", "zstd"]
+
+
+class CameraConfig(BaseModel):
+    """Configuration for a single camera feed."""
+
+    id: str = Field(..., min_length=1, pattern=r"^[a-zA-Z0-9_\-]+$")
+    name: str | None = None
+    backend: BackendType = "auto"
+    device_id: str | None = Field(
+        default=None,
+        description=(
+            "Persistent hardware identifier: macOS AVFoundation uniqueID, "
+            "Linux /dev/v4l/by-id/... or /dev/v4l/by-path/... or /dev/videoN, "
+            "or mock://0."
+        ),
+    )
+    device_name_match: str | None = Field(
+        default=None,
+        description="Optional case-insensitive substring match against camera display name.",
+    )
+    width: int = Field(default=1280, ge=160, le=7680)
+    height: int = Field(default=720, ge=120, le=4320)
+    fps: float = Field(default=30.0, gt=0.0, le=240.0)
+    pixel_format: PixelFormat = "mjpeg"
+    jpeg_quality: int = Field(default=85, ge=10, le=100)
+    topic: str | None = None
+    frame_id: str | None = None
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def _populate_defaults(self) -> CameraConfig:
+        if self.name is None:
+            self.name = self.id
+        if self.topic is None:
+            self.topic = f"/cam/{self.id}/compressed"
+        if self.frame_id is None:
+            self.frame_id = f"{self.id}_optical_frame"
+        return self
+
+
+class MachineConfig(BaseModel):
+    """Configuration for a capture host machine (local or remote)."""
+
+    id: str = Field(..., min_length=1, pattern=r"^[a-zA-Z0-9_\-]+$")
+    host: str = "127.0.0.1"
+    storage_dir: str = "./recordings"
+    cameras: list[CameraConfig] = Field(default_factory=list)
+
+
+class RecordingConfig(BaseModel):
+    """Recording mode and output settings."""
+
+    mode: RecordingMode = "standalone"
+    output_dir: str = "./recordings"
+    write_mcap: bool = True
+    write_mp4: bool = False
+    mcap_compression: McapCompression = "none"
+
+
+class ROS2Config(BaseModel):
+    """ROS 2 bridge and topic recording configuration (Phase 3)."""
+
+    enabled: bool = False
+    domain_id: int = 0
+    topics: list[str] = Field(default_factory=list)
+
+
+class ClockConfig(BaseModel):
+    """Clock synchronization health alert thresholds."""
+
+    warn_offset_ms: float = 2.0
+    error_offset_ms: float = 10.0
+
+
+class UIConfig(BaseModel):
+    """Web UI server settings."""
+
+    host: str = "127.0.0.1"
+    port: int = 8080
+    preview_max_fps: float = Field(default=15.0, gt=0.0, le=60.0)
+
+
+class CamBridgeConfig(BaseModel):
+    """Root configuration for CamBridge."""
+
+    session_prefix: str = "session"
+    recording: RecordingConfig = Field(default_factory=RecordingConfig)
+    ui: UIConfig = Field(default_factory=UIConfig)
+    clock: ClockConfig = Field(default_factory=ClockConfig)
+    ros2: ROS2Config = Field(default_factory=ROS2Config)
+    machines: list[MachineConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> CamBridgeConfig:
+        machine_ids: set[str] = set()
+        cam_ids: set[str] = set()
+        for machine in self.machines:
+            if machine.id in machine_ids:
+                raise ValueError(f"Duplicate machine id: {machine.id}")
+            machine_ids.add(machine.id)
+            for cam in machine.cameras:
+                if cam.id in cam_ids:
+                    raise ValueError(f"Duplicate camera id: {cam.id}")
+                cam_ids.add(cam.id)
+        return self
+
+    def get_machine(self, machine_id: str | None = None) -> MachineConfig:
+        """Return the matching machine config (or the first machine if None)."""
+        if not self.machines:
+            raise ValueError("Configuration defines no machines.")
+        if machine_id is None:
+            return self.machines[0]
+        for machine in self.machines:
+            if machine.id == machine_id:
+                return machine
+        raise KeyError(f"Machine '{machine_id}' not found in configuration.")
+
+    def enabled_cameras(self, machine_id: str | None = None) -> list[CameraConfig]:
+        """Return enabled cameras for a specific machine (or all machines if None)."""
+        if machine_id is not None:
+            return [c for c in self.get_machine(machine_id).cameras if c.enabled]
+        return [c for m in self.machines for c in m.cameras if c.enabled]
+
+
+def load_config(path: str | Path) -> CamBridgeConfig:
+    """Load and validate a YAML configuration file."""
+    cfg_path = Path(path)
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f) or {}
+    return CamBridgeConfig.model_validate(raw)
+
+
+def save_config(config: CamBridgeConfig, path: str | Path) -> None:
+    """Write a CamBridgeConfig to YAML."""
+    cfg_path = Path(path)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    with cfg_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(config.model_dump(mode="json"), f, sort_keys=False)
+
+
+def default_mock_config(num_cameras: int = 3) -> CamBridgeConfig:
+    """Create a ready-to-run standalone configuration using synthetic mock cameras."""
+    cameras = [
+        CameraConfig(
+            id=f"cam_{i}",
+            name=f"Mock Camera {i}",
+            backend="mock",
+            device_id=f"mock://{i}",
+            width=640,
+            height=480,
+            fps=30.0,
+            pixel_format="mjpeg",
+        )
+        for i in range(num_cameras)
+    ]
+    return CamBridgeConfig(
+        recording=RecordingConfig(
+            mode="standalone",
+            output_dir="./recordings",
+            write_mcap=True,
+            write_mp4=False,
+        ),
+        machines=[
+            MachineConfig(
+                id="local",
+                host="127.0.0.1",
+                storage_dir="./recordings",
+                cameras=cameras,
+            )
+        ],
+    )

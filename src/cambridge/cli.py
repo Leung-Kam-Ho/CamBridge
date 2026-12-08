@@ -1,0 +1,291 @@
+"""Command-line interface for CamBridge."""
+
+from __future__ import annotations
+
+import json
+import logging
+import signal
+import time
+from pathlib import Path
+
+import typer
+import uvicorn
+from mcap.reader import make_reader
+from rich.console import Console
+from rich.table import Table
+
+from cambridge.capture import discover_all_devices
+from cambridge.config import (
+    CamBridgeConfig,
+    CameraConfig,
+    MachineConfig,
+    default_mock_config,
+    load_config,
+    save_config,
+)
+from cambridge.controller import LocalAgent
+from cambridge.recorder import merge_mcap_files
+from cambridge.ui import create_app
+
+app = typer.Typer(
+    name="cambridge",
+    help="Cross-platform multi-camera and ROS 2 synchronized MCAP recording system.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _setup_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+
+def _resolve_config(
+    config: Path | None,
+    mock: int | None,
+    output_dir: Path | None = None,
+    write_mp4: bool | None = None,
+) -> CamBridgeConfig:
+    if config is not None:
+        cfg = load_config(config)
+    elif mock is not None:
+        cfg = default_mock_config(num_cameras=mock)
+    else:
+        raise typer.BadParameter("Provide either --config <path.yaml> or --mock <count>.")
+    if output_dir is not None:
+        cfg.recording.output_dir = str(output_dir)
+        for m in cfg.machines:
+            m.storage_dir = str(output_dir)
+    if write_mp4 is not None:
+        cfg.recording.write_mp4 = write_mp4
+    return cfg
+
+
+@app.command()
+def devices(
+    include_mock: bool = typer.Option(False, "--include-mock", help="Include synthetic mock cameras."),
+    as_json: bool = typer.Option(False, "--json", help="Print output as JSON."),
+) -> None:
+    """Discover connected cameras with persistent hardware IDs."""
+    found = discover_all_devices(include_mock=include_mock)
+    if as_json:
+        typer.echo(json.dumps([d.to_dict() for d in found], indent=2))
+        return
+
+    if not found:
+        console.print("[yellow]No physical cameras detected.[/yellow] Try --include-mock to test.")
+        return
+
+    table = Table(title="Discovered Cameras")
+    table.add_column("Backend", style="cyan")
+    table.add_column("Name", style="bold")
+    table.add_column("Persistent Device ID", style="green")
+    table.add_column("Transport")
+    table.add_column("Sample Formats", overflow="fold")
+
+    for dev in found:
+        fmt_preview = ", ".join(dev.supported_formats[:4])
+        if len(dev.supported_formats) > 4:
+            fmt_preview += f" (+{len(dev.supported_formats) - 4} more)"
+        table.add_row(
+            dev.backend,
+            dev.name,
+            dev.device_id,
+            dev.transport_type or "-",
+            fmt_preview or "-",
+        )
+    console.print(table)
+
+
+@app.command("init-config")
+def init_config(
+    output: Path = typer.Option(Path("cambridge.yaml"), "--output", "-o", help="Output YAML path."),
+    mock: int | None = typer.Option(None, "--mock", help="Generate config with N mock cameras."),
+    machine_id: str = typer.Option("local", "--machine-id", help="Machine identifier."),
+) -> None:
+    """Generate a starter YAML config from discovered cameras (or mock cameras)."""
+    if mock is not None:
+        cfg = default_mock_config(num_cameras=mock)
+        cfg.machines[0].id = machine_id
+    else:
+        found = discover_all_devices(include_mock=False)
+        if not found:
+            console.print(
+                "[yellow]No physical cameras found; generating 3-camera mock config instead.[/yellow]"
+            )
+            cfg = default_mock_config(num_cameras=3)
+            cfg.machines[0].id = machine_id
+        else:
+            cameras = [
+                CameraConfig(
+                    id=f"cam_{idx}",
+                    name=dev.name,
+                    backend=dev.backend,  # type: ignore[arg-type]
+                    device_id=dev.device_id,
+                    width=1280,
+                    height=720,
+                    fps=30.0,
+                    pixel_format="mjpeg",
+                )
+                for idx, dev in enumerate(found)
+            ]
+            cfg = CamBridgeConfig(
+                machines=[MachineConfig(id=machine_id, cameras=cameras)],
+            )
+    save_config(cfg, output)
+    console.print(f"[green]Wrote configuration to[/green] {output}")
+
+
+@app.command()
+def run(
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to cambridge YAML config."),
+    mock: int | None = typer.Option(None, "--mock", help="Run with N synthetic mock cameras."),
+    machine: str | None = typer.Option(None, "--machine", "-m", help="Machine ID from config."),
+    host: str | None = typer.Option(None, "--host", help="Override Web UI bind host."),
+    port: int | None = typer.Option(None, "--port", "-p", help="Override Web UI port."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Override recording output dir."),
+    write_mp4: bool | None = typer.Option(
+        None, "--write-mp4/--no-write-mp4", help="Also write standalone MKV + timestamps.jsonl."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Start cameras and launch the CamBridge Web UI dashboard."""
+    _setup_logging(verbose)
+    cfg = _resolve_config(config=config, mock=mock, output_dir=output_dir, write_mp4=write_mp4)
+    bind_host = host or cfg.ui.host
+    bind_port = port or cfg.ui.port
+
+    web_app = create_app(config=cfg, machine_id=machine)
+    console.print(
+        f"[bold green]CamBridge Web UI[/bold green] listening at "
+        f"[link=http://{bind_host}:{bind_port}]http://{bind_host}:{bind_port}[/link]"
+    )
+    uvicorn.run(web_app, host=bind_host, port=bind_port, log_level="warning" if not verbose else "info")
+
+
+@app.command()
+def record(
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to cambridge YAML config."),
+    mock: int | None = typer.Option(None, "--mock", help="Record N synthetic mock cameras."),
+    machine: str | None = typer.Option(None, "--machine", "-m", help="Machine ID from config."),
+    duration: float | None = typer.Option(
+        None, "--duration", "-d", help="Recording duration in seconds (omit for Ctrl+C)."
+    ),
+    session_id: str | None = typer.Option(None, "--session-id", help="Explicit session ID."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Override recording output dir."),
+    write_mp4: bool | None = typer.Option(
+        None, "--write-mp4/--no-write-mp4", help="Also write standalone MKV + timestamps.jsonl."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Record synchronized multi-camera streams headlessly from the CLI."""
+    _setup_logging(verbose)
+    cfg = _resolve_config(config=config, mock=mock, output_dir=output_dir, write_mp4=write_mp4)
+    agent = LocalAgent(cfg, machine_id=machine)
+
+    stop_requested = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    agent.start()
+    try:
+        # Give cameras a brief moment to deliver initial frames
+        time.sleep(0.25)
+        sid = agent.start_recording(session_id=session_id)
+        console.print(
+            f"[bold red]Recording[/bold red] session [cyan]{sid}[/cyan] -> "
+            f"{agent.machine.storage_dir or cfg.recording.output_dir}"
+        )
+        start_t = time.monotonic()
+        while not stop_requested:
+            if duration is not None and (time.monotonic() - start_t) >= duration:
+                break
+            time.sleep(0.1)
+        summary = agent.stop_recording()
+        if summary is not None:
+            console.print(
+                f"[green]Saved[/green] {summary.frames_written} frames "
+                f"(dropped: {summary.frames_dropped}) in {summary.duration_s:.2f}s"
+            )
+            if summary.mcap_path:
+                console.print(f"  MCAP      : {summary.mcap_path}")
+            for vid in summary.mp4_paths:
+                console.print(f"  Video     : {vid}")
+            if summary.timestamps_path:
+                console.print(f"  Timestamps: {summary.timestamps_path}")
+    finally:
+        agent.stop()
+
+
+@app.command()
+def merge(
+    output: Path = typer.Argument(..., help="Destination merged .mcap path."),
+    inputs: list[Path] = typer.Argument(..., help="Input .mcap files to merge."),
+    compression: str = typer.Option("none", "--compression", help="none, lz4, or zstd"),
+) -> None:
+    """Merge multiple MCAP files into one timestamp-ordered ROS 2 MCAP."""
+    if not inputs:
+        raise typer.BadParameter("Provide at least one input MCAP file.")
+    summary = merge_mcap_files(inputs, output, compression=compression)
+    console.print(
+        f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']}"
+    )
+    for topic, count in summary["topic_counts"].items():
+        console.print(f"  {topic}: {count} messages")
+
+
+@app.command()
+def inspect(
+    mcap_file: Path = typer.Argument(..., help="Path to an .mcap file to inspect."),
+) -> None:
+    """Inspect topics, schemas, timestamps, and metadata in an MCAP recording."""
+    with mcap_file.open("rb") as f:
+        reader = make_reader(f)
+        summary = reader.get_summary()
+        header = reader.get_header()
+
+        console.print(
+            f"[bold]MCAP File:[/bold] {mcap_file}  "
+            f"(profile={header.profile}, library={header.library})"
+        )
+        if summary is None or summary.statistics is None:
+            console.print("[yellow]No summary section found in MCAP file.[/yellow]")
+            return
+
+        stats = summary.statistics
+        dur_s = (stats.message_end_time - stats.message_start_time) / 1e9
+        console.print(
+            f"Messages: [bold]{stats.message_count}[/bold] | "
+            f"Duration: [bold]{dur_s:.3f}s[/bold] | "
+            f"Channels: [bold]{stats.channel_count}[/bold]"
+        )
+
+        table = Table(title="Channels")
+        table.add_column("ID")
+        table.add_column("Topic", style="cyan")
+        table.add_column("Schema", style="green")
+        table.add_column("Encoding")
+        table.add_column("Count", justify="right")
+
+        for ch_id, ch in sorted(summary.channels.items()):
+            schema = summary.schemas.get(ch.schema_id)
+            cnt = stats.channel_message_counts.get(ch_id, 0)
+            table.add_row(
+                str(ch_id),
+                ch.topic,
+                schema.name if schema else "-",
+                ch.message_encoding,
+                str(cnt),
+            )
+        console.print(table)
+
+
+if __name__ == "__main__":
+    app()
