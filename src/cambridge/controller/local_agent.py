@@ -230,9 +230,7 @@ class LocalAgent:
             rec_cfg = RecordingConfig(
                 mode=self.config.recording.mode,
                 output_dir=self.machine.storage_dir or self.config.recording.output_dir,
-                write_mcap=(
-                    self.config.recording.write_mcap if write_mcap is None else write_mcap
-                ),
+                write_mcap=(self.config.recording.write_mcap if write_mcap is None else write_mcap),
                 write_mp4=self.config.recording.write_mp4 if write_mp4 is None else write_mp4,
                 mcap_compression=self.config.recording.mcap_compression,
             )

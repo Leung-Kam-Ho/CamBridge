@@ -95,7 +95,11 @@ def test_multicam_session_records_mcap_and_mp4(tmp_path: Path) -> None:
             topics_seen.add(channel.topic)
             msg_count += 1
 
-    assert topics_seen == {"/cam/cam_0/compressed", "/cam/cam_1/compressed", "/cam/cam_2/compressed"}
+    assert topics_seen == {
+        "/cam/cam_0/compressed",
+        "/cam/cam_1/compressed",
+        "/cam/cam_2/compressed",
+    }
     assert msg_count == summary.frames_written
 
     # Verify standalone MP4 + timestamps.jsonl

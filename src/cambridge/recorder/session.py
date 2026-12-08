@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cambridge.config import RecordingConfig
@@ -55,7 +55,7 @@ class SessionSummary:
 
 def make_session_id(prefix: str = "session") -> str:
     """Create a sortable UTC timestamped session identifier."""
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     return f"{prefix}_{ts}"
 
 

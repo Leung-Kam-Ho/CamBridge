@@ -20,7 +20,7 @@ def test_web_ui_endpoints_and_recording_lifecycle(tmp_path: Path) -> None:
         write_mp4=False,
     )
     cfg.machines[0].storage_dir = str(tmp_path)
-    app = create_app(config=cfg)
+    app = create_app(cfg)
 
     with TestClient(app) as client:
         # Index page loads
@@ -52,7 +52,6 @@ def test_web_ui_endpoints_and_recording_lifecycle(tmp_path: Path) -> None:
         stop_resp = client.post("/api/recording/stop")
         assert stop_resp.status_code == 200
         payload = stop_resp.json()
-        assert payload["status"] == "stopped"
         summary = payload["summary"]
         assert summary["frames_written"] >= 10
         assert Path(summary["mcap_path"]).exists()

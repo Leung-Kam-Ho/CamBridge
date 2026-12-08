@@ -270,9 +270,8 @@ def list_v4l2_devices() -> list[CameraDeviceInfo]:
                     fcntl.ioctl(fd, VIDIOC_ENUM_FMT, fmtdesc)
                 except OSError:
                     break
-                formats.append(
-                    f"{_fourcc_str(fmtdesc.pixelformat)} ({fmtdesc.description.decode(errors='replace')})"
-                )
+                desc = fmtdesc.description.decode(errors="replace")
+                formats.append(f"{_fourcc_str(fmtdesc.pixelformat)} ({desc})")
                 idx += 1
 
             real_path = os.path.realpath(dev_path)
@@ -357,7 +356,9 @@ class V4L2CameraBackend(CameraBackend):
         dev_path = self._resolve_device_path()
         self._fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
         try:
-            pix_fmt = V4L2_PIX_FMT_H264 if self.config.pixel_format == "h264" else V4L2_PIX_FMT_MJPEG
+            pix_fmt = (
+                V4L2_PIX_FMT_H264 if self.config.pixel_format == "h264" else V4L2_PIX_FMT_MJPEG
+            )
             self._codec = "h264" if self.config.pixel_format == "h264" else "jpeg"
 
             fmt = _v4l2_format()

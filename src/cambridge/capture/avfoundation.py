@@ -68,12 +68,11 @@ def _discovery_device_types(AVFoundation: Any) -> list[Any]:
 def _discover_av_devices() -> list[Any]:
     AVFoundation, _CoreMedia, _Quartz, _dispatch, _objc = _import_macos_frameworks()
     device_types = _discovery_device_types(AVFoundation)
-    session = (
-        AVFoundation.AVCaptureDeviceDiscoverySession.discoverySessionWithDeviceTypes_mediaType_position_(
-            device_types,
-            AVFoundation.AVMediaTypeVideo,
-            AVFoundation.AVCaptureDevicePositionUnspecified,
-        )
+    discovery_cls = AVFoundation.AVCaptureDeviceDiscoverySession
+    session = discovery_cls.discoverySessionWithDeviceTypes_mediaType_position_(
+        device_types,
+        AVFoundation.AVMediaTypeVideo,
+        AVFoundation.AVCaptureDevicePositionUnspecified,
     )
     return list(session.devices() or [])
 
@@ -303,7 +302,9 @@ class AVFoundationCameraBackend(CameraBackend):
             finally:
                 device.unlockForConfiguration()
         else:
-            logger.warning("Could not lock device %s for format config: %s", self.config.id, lock_err)
+            logger.warning(
+                "Could not lock device %s for format config: %s", self.config.id, lock_err
+            )
 
         output = AVFoundation.AVCaptureVideoDataOutput.alloc().init()
         output.setAlwaysDiscardsLateVideoFrames_(True)
@@ -319,7 +320,7 @@ class AVFoundationCameraBackend(CameraBackend):
             self._handle_sample_buffer, self._on_backend_drop
         )
         self._queue = dispatch.dispatch_queue_create(
-            f"com.cambridge.capture.{self.config.id}".encode("utf-8"), None
+            f"com.cambridge.capture.{self.config.id}".encode(), None
         )
         output.setSampleBufferDelegate_queue_(self._delegate, self._queue)
 

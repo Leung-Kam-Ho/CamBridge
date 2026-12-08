@@ -103,7 +103,7 @@ def create_app(
             while True:
                 frame = await asyncio.to_thread(runner.wait_for_next_frame, last_seq, 0.5)
                 if frame is None:
-                    if not runner.get_stats().status in ("starting", "streaming", "recording"):
+                    if runner.get_stats().status not in ("starting", "streaming", "recording"):
                         break
                     continue
                 now = time.monotonic()

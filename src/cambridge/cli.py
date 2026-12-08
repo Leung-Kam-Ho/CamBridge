@@ -65,7 +65,9 @@ def _resolve_config(
 
 @app.command()
 def devices(
-    include_mock: bool = typer.Option(False, "--include-mock", help="Include synthetic mock cameras."),
+    include_mock: bool = typer.Option(
+        False, "--include-mock", help="Include synthetic mock cameras."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Print output as JSON."),
 ) -> None:
     """Discover connected cameras with persistent hardware IDs."""
@@ -113,7 +115,8 @@ def init_config(
         found = discover_all_devices(include_mock=False)
         if not found:
             console.print(
-                "[yellow]No physical cameras found; generating 3-camera mock config instead.[/yellow]"
+                "[yellow]No physical cameras found; "
+                "generating 3-camera mock config instead.[/yellow]"
             )
             cfg = default_mock_config(num_cameras=3)
             cfg.machines[0].id = machine_id
@@ -140,14 +143,18 @@ def init_config(
 
 @app.command()
 def run(
-    config: Path | None = typer.Option(None, "--config", "-c", help="Path to cambridge YAML config."),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to cambridge YAML config."
+    ),
     mock: int | None = typer.Option(None, "--mock", help="Run with N synthetic mock cameras."),
     machine: str | None = typer.Option(None, "--machine", "-m", help="Machine ID from config."),
     host: str | None = typer.Option(None, "--host", help="Override Web UI bind host."),
     port: int | None = typer.Option(None, "--port", "-p", help="Override Web UI port."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Override recording output dir."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="Override recording output dir."
+    ),
     write_mp4: bool | None = typer.Option(
-        None, "--write-mp4/--no-write-mp4", help="Also write standalone MKV + timestamps.jsonl."
+        None, "--write-mp4/--no-write-mp4", help="Also write standalone MP4 + timestamps.jsonl."
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
@@ -162,21 +169,27 @@ def run(
         f"[bold green]CamBridge Web UI[/bold green] listening at "
         f"[link=http://{bind_host}:{bind_port}]http://{bind_host}:{bind_port}[/link]"
     )
-    uvicorn.run(web_app, host=bind_host, port=bind_port, log_level="warning" if not verbose else "info")
+    uvicorn.run(
+        web_app, host=bind_host, port=bind_port, log_level="warning" if not verbose else "info"
+    )
 
 
 @app.command()
 def record(
-    config: Path | None = typer.Option(None, "--config", "-c", help="Path to cambridge YAML config."),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Path to cambridge YAML config."
+    ),
     mock: int | None = typer.Option(None, "--mock", help="Record N synthetic mock cameras."),
     machine: str | None = typer.Option(None, "--machine", "-m", help="Machine ID from config."),
     duration: float | None = typer.Option(
         None, "--duration", "-d", help="Recording duration in seconds (omit for Ctrl+C)."
     ),
     session_id: str | None = typer.Option(None, "--session-id", help="Explicit session ID."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Override recording output dir."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="Override recording output dir."
+    ),
     write_mp4: bool | None = typer.Option(
-        None, "--write-mp4/--no-write-mp4", help="Also write standalone MKV + timestamps.jsonl."
+        None, "--write-mp4/--no-write-mp4", help="Also write standalone MP4 + timestamps.jsonl."
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:

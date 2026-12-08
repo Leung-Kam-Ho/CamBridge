@@ -30,7 +30,9 @@ class _SingleCameraVideoSink:
         self._stream: Any = self._container.add_stream(av_codec, rate=max(1, int(round(fps))))
         self._stream.width = width
         self._stream.height = height
+        self._stream.pix_fmt = "yuv420p" if codec == "h264" else "yuvj420p"
         self._stream.time_base = Fraction(1, 1_000_000)  # microsecond PTS precision
+        self._stream.codec_context.open()
         self._start_ns: int | None = None
         self._last_pts: int = -1
         self._frame_count = 0
@@ -61,7 +63,9 @@ class _SingleCameraVideoSink:
 class Mp4CameraWriter:
     """Writes per-camera zero-reencode MP4 files plus a unified timestamps.jsonl sidecar."""
 
-    def __init__(self, session_dir: str | Path, target_fps_map: dict[str, float] | None = None) -> None:
+    def __init__(
+        self, session_dir: str | Path, target_fps_map: dict[str, float] | None = None
+    ) -> None:
         self.session_dir = Path(session_dir)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self._fps_map = target_fps_map or {}

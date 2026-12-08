@@ -7,7 +7,7 @@ import io
 import math
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from PIL import Image, ImageDraw
 
@@ -70,11 +70,11 @@ class MockCameraBackend(CameraBackend):
         # Header bar with camera accent color
         bar_h = max(36, h // 10)
         draw.rectangle([(0, 0), (w, bar_h)], fill=self._accent)
-        draw.text(
-            (12, 10),
-            f"{self.machine_id}/{self.config.id}  |  {w}x{h} @ {self.config.fps:.0f}fps  |  seq={seq}",
-            fill=(255, 255, 255),
+        header_text = (
+            f"{self.machine_id}/{self.config.id}  |  "
+            f"{w}x{h} @ {self.config.fps:.0f}fps  |  seq={seq}"
         )
+        draw.text((12, 10), header_text, fill=(255, 255, 255))
 
         # Synchronized sweep bar driven by wall_ns (all mock cams align visually!)
         sec_frac = (wall_ns / 1e9) % 2.0
@@ -94,9 +94,7 @@ class MockCameraBackend(CameraBackend):
         )
 
         # Precise wall-clock timestamp overlay
-        ts = datetime.fromtimestamp(wall_ns / 1e9, tz=timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S.%f"
-        )[:-3]
+        ts = datetime.fromtimestamp(wall_ns / 1e9, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         draw.text((margin, track_y + 36), f"UTC: {ts}", fill=(226, 232, 240))
         draw.text((margin, track_y + 56), f"wall_ns: {wall_ns}", fill=(148, 163, 184))
         draw.text(

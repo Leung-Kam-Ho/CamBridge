@@ -112,7 +112,7 @@ class CameraStats:
 
 def encode_frame_packet(frame: CapturedFrame) -> bytes:
     """Serialize a CapturedFrame into a compact binary wire packet."""
-    meta = f"{frame.machine_id}\0{frame.camera_id}\0{frame.frame_id}\0{frame.topic}".encode("utf-8")
+    meta = f"{frame.machine_id}\0{frame.camera_id}\0{frame.frame_id}\0{frame.topic}".encode()
     codec_id = _CODEC_TO_ID[frame.codec]
     hw_pts = -1 if frame.hw_pts_ns is None else frame.hw_pts_ns
     header = struct.pack(
