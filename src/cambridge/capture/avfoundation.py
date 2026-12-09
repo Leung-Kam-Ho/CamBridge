@@ -14,7 +14,9 @@ import io
 import logging
 import struct
 import sys
+import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from PIL import Image
@@ -36,16 +38,56 @@ def _fourcc_to_str(val: int) -> str:
     return struct.pack(">I", val & 0xFFFFFFFF).decode("ascii", errors="replace").strip()
 
 
-def _import_macos_frameworks() -> tuple[Any, Any, Any, Any, Any]:
-    if sys.platform != "darwin":
-        raise RuntimeError("AVFoundation backend is only available on macOS.")
-    import AVFoundation
-    import CoreMedia
-    import dispatch
-    import objc
-    import Quartz
+_FW_LOCK = threading.Lock()
+_FW_CACHE: tuple[Any, Any, Any, Any, Any] | None = None
+_CV_FUNCS: SimpleNamespace | None = None
+_CM_FUNCS: SimpleNamespace | None = None
 
-    return AVFoundation, CoreMedia, Quartz, dispatch, objc
+
+def _import_macos_frameworks() -> tuple[Any, Any, Any, Any, Any]:
+    """Import macOS frameworks and eagerly resolve CoreMedia/CoreVideo symbols once.
+
+    PyObjC's lazy module importer (`objc._lazyimport`) is not thread-safe on first
+    attribute access. Pre-resolving all functions under a lock prevents `KeyError`
+    races when multiple cameras fire GCD callbacks concurrently.
+    """
+    global _FW_CACHE, _CV_FUNCS, _CM_FUNCS
+    if _FW_CACHE is not None:
+        return _FW_CACHE
+    with _FW_LOCK:
+        if _FW_CACHE is not None:
+            return _FW_CACHE
+        if sys.platform != "darwin":
+            raise RuntimeError("AVFoundation backend is only available on macOS.")
+        import AVFoundation
+        import CoreMedia
+        import dispatch
+        import objc
+        import Quartz
+
+        _CM_FUNCS = SimpleNamespace(
+            get_pts=CoreMedia.CMSampleBufferGetPresentationTimeStamp,
+            get_host_clock=CoreMedia.CMClockGetHostTimeClock,
+            clock_get_time=CoreMedia.CMClockGetTime,
+            time_get_seconds=CoreMedia.CMTimeGetSeconds,
+            get_data_buffer=CoreMedia.CMSampleBufferGetDataBuffer,
+            block_get_len=CoreMedia.CMBlockBufferGetDataLength,
+            block_copy_bytes=CoreMedia.CMBlockBufferCopyDataBytes,
+            get_fmt_desc=CoreMedia.CMSampleBufferGetFormatDescription,
+            fmt_get_dims=CoreMedia.CMVideoFormatDescriptionGetDimensions,
+            get_image_buffer=CoreMedia.CMSampleBufferGetImageBuffer,
+        )
+        _CV_FUNCS = SimpleNamespace(
+            lock_base=Quartz.CVPixelBufferLockBaseAddress,
+            unlock_base=Quartz.CVPixelBufferUnlockBaseAddress,
+            get_width=Quartz.CVPixelBufferGetWidth,
+            get_height=Quartz.CVPixelBufferGetHeight,
+            get_bpr=Quartz.CVPixelBufferGetBytesPerRow,
+            get_base=Quartz.CVPixelBufferGetBaseAddress,
+            lock_readonly=Quartz.kCVPixelBufferLock_ReadOnly,
+        )
+        _FW_CACHE = (AVFoundation, CoreMedia, Quartz, dispatch, objc)
+        return _FW_CACHE
 
 
 def _discovery_device_types(AVFoundation: Any) -> list[Any]:
@@ -342,16 +384,20 @@ class AVFoundationCameraBackend(CameraBackend):
     def _handle_sample_buffer(self, sample_buffer: Any) -> None:
         if not self._running or self._on_frame is None:
             return
-        _AVFoundation, CoreMedia, Quartz, _dispatch, _objc = _import_macos_frameworks()
+        if _CM_FUNCS is None or _CV_FUNCS is None:
+            _import_macos_frameworks()
+        cm = _CM_FUNCS
+        cv = _CV_FUNCS
+        assert cm is not None and cv is not None
 
         now_wall_ns = time.time_ns()
         now_mono_ns = time.monotonic_ns()
 
         # Map hardware CMSampleBuffer PTS (on host time clock) to wall-clock ns
-        pts = CoreMedia.CMSampleBufferGetPresentationTimeStamp(sample_buffer)
-        host_now = CoreMedia.CMClockGetTime(CoreMedia.CMClockGetHostTimeClock())
-        pts_s = float(CoreMedia.CMTimeGetSeconds(pts))
-        host_now_s = float(CoreMedia.CMTimeGetSeconds(host_now))
+        pts = cm.get_pts(sample_buffer)
+        host_now = cm.clock_get_time(cm.get_host_clock())
+        pts_s = float(cm.time_get_seconds(pts))
+        host_now_s = float(cm.time_get_seconds(host_now))
         hw_pts_ns = int(pts_s * 1_000_000_000) if pts_s > 0 else None
         delta_ns = int((host_now_s - pts_s) * 1_000_000_000) if pts_s > 0 else 0
         wall_ns = now_wall_ns - delta_ns if 0 <= delta_ns < 500_000_000 else now_wall_ns
@@ -362,35 +408,31 @@ class AVFoundationCameraBackend(CameraBackend):
         height = self.config.height
 
         # Fast path: compressed JPEG CMBlockBuffer (zero decode!)
-        block_buf = (
-            CoreMedia.CMSampleBufferGetDataBuffer(sample_buffer)
-            if self._passthrough_jpeg
-            else None
-        )
+        block_buf = cm.get_data_buffer(sample_buffer) if self._passthrough_jpeg else None
         if block_buf is not None:
-            length = CoreMedia.CMBlockBufferGetDataLength(block_buf)
+            length = cm.block_get_len(block_buf)
             if length > 0:
-                status, data_out = CoreMedia.CMBlockBufferCopyDataBytes(
+                status, data_out = cm.block_copy_bytes(
                     block_buf, 0, length, bytearray(length)
                 )
                 if status == 0:
                     payload_bytes = bytes(data_out)
-                    fmt_desc = CoreMedia.CMSampleBufferGetFormatDescription(sample_buffer)
+                    fmt_desc = cm.get_fmt_desc(sample_buffer)
                     if fmt_desc is not None:
-                        dims = CoreMedia.CMVideoFormatDescriptionGetDimensions(fmt_desc)
+                        dims = cm.fmt_get_dims(fmt_desc)
                         width, height = int(dims.width), int(dims.height)
 
         # Fallback / H.264 path: CVPixelBuffer (32BGRA -> JPEG or VideoToolbox H.264)
         if payload_bytes is None:
-            pixel_buf = CoreMedia.CMSampleBufferGetImageBuffer(sample_buffer)
+            pixel_buf = cm.get_image_buffer(sample_buffer)
             if pixel_buf is None:
                 return
-            Quartz.CVPixelBufferLockBaseAddress(pixel_buf, Quartz.kCVPixelBufferLock_ReadOnly)
+            cv.lock_base(pixel_buf, cv.lock_readonly)
             try:
-                width = int(Quartz.CVPixelBufferGetWidth(pixel_buf))
-                height = int(Quartz.CVPixelBufferGetHeight(pixel_buf))
-                bytes_per_row = int(Quartz.CVPixelBufferGetBytesPerRow(pixel_buf))
-                base_addr = Quartz.CVPixelBufferGetBaseAddress(pixel_buf)
+                width = int(cv.get_width(pixel_buf))
+                height = int(cv.get_height(pixel_buf))
+                bytes_per_row = int(cv.get_bpr(pixel_buf))
+                base_addr = cv.get_base(pixel_buf)
                 total_bytes = bytes_per_row * height
                 if hasattr(base_addr, "as_buffer"):
                     raw_view = base_addr.as_buffer(total_bytes)
@@ -420,7 +462,7 @@ class AVFoundationCameraBackend(CameraBackend):
                     img.save(out_buf, format="JPEG", quality=self.config.jpeg_quality)
                     payload_bytes = out_buf.getvalue()
             finally:
-                Quartz.CVPixelBufferUnlockBaseAddress(pixel_buf, Quartz.kCVPixelBufferLock_ReadOnly)
+                cv.unlock_base(pixel_buf, cv.lock_readonly)
 
         if not payload_bytes:
             return

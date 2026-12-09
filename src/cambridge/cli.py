@@ -140,10 +140,15 @@ def init_config(
     ),
 ) -> None:
     """Generate a starter YAML config from discovered cameras (or mock cameras)."""
+    cam_prefix = f"{machine_id}_cam" if machine_id != "local" else "cam"
     if mock is not None:
         cfg = default_mock_config(num_cameras=mock)
         cfg.machines[0].id = machine_id
-        for cam in cfg.machines[0].cameras:
+        for idx, cam in enumerate(cfg.machines[0].cameras):
+            cam.id = f"{cam_prefix}_{idx}"
+            cam.topic = f"/cam/{cam.id}/compressed"
+            cam.camera_info_topic = f"/cam/{cam.id}/camera_info"
+            cam.frame_id = f"{cam.id}_optical_frame"
             cam.width = width
             cam.height = height
             cam.fps = fps
@@ -156,14 +161,18 @@ def init_config(
             )
             cfg = default_mock_config(num_cameras=3)
             cfg.machines[0].id = machine_id
-            for cam in cfg.machines[0].cameras:
+            for idx, cam in enumerate(cfg.machines[0].cameras):
+                cam.id = f"{cam_prefix}_{idx}"
+                cam.topic = f"/cam/{cam.id}/compressed"
+                cam.camera_info_topic = f"/cam/{cam.id}/camera_info"
+                cam.frame_id = f"{cam.id}_optical_frame"
                 cam.width = width
                 cam.height = height
                 cam.fps = fps
         else:
             cameras = [
                 CameraConfig(
-                    id=f"cam_{idx}",
+                    id=f"{cam_prefix}_{idx}",
                     name=dev.name,
                     backend=dev.backend,  # type: ignore[arg-type]
                     device_id=dev.device_id,

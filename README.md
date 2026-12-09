@@ -46,15 +46,22 @@ This prints a table with each camera's **Persistent Device ID**, backend, transp
 - **Linux (`v4l2`):** Uses `/dev/v4l/by-id/...` (USB serial) or `/dev/v4l/by-path/...` (physical USB port—recommended when plugging in 3+ identical cameras that share an empty/identical serial number).
 
 ### Step B — Generate a Starter Config Automatically
+Each machine generates its own camera config independently (no need to mirror camera lists across PCs):
+
 ```bash
-# Standalone (auto-discovers real cameras, 1920x1080@30fps, 60s auto-save):
+# 1. Standalone single machine (auto-discovers real cameras, 1920x1080@30fps, 60s auto-save):
 uv run cambridge init-config -o configs/cambridge.yaml
 
-# With ROS 2 + Docker enabled (sets mode: distributed, publish_full_stream: true, ros2.enabled: true):
+# 2. Primary macOS host with ROS 2 + Docker (mode: distributed, publish_full_stream: true, ros2.enabled: true):
 uv run cambridge init-config -o configs/cambridge.yaml --machine-id mac_host --ros2 \
   --ros2-topic /joint_states --ros2-topic /imu/data --ros2-topic /tf
+
+# 3. Secondary Linux machine (`pc2`) connecting to macOS controller (`lablab.local`):
+uv run cambridge init-config -o configs/pc2.yaml --machine-id pc2 --mode distributed
 ```
-Then launch Docker pointing at your generated config (keep it inside `configs/` so Docker mounts it automatically):
+> **Identical USB cameras on Linux:** If 3+ identical webcams share the same serial in `/dev/v4l/by-id`, inspect `uv run cambridge devices --json` and use each camera's distinct `by_path_path` (`/dev/v4l/by-path/...`) in `configs/pc2.yaml`.
+
+When running **ROS 2 in Docker**, keep your config inside `configs/` (mounted automatically into `/workspace/configs`) and pass `CAMBRIDGE_CONFIG`:
 ```bash
 CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
   docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
@@ -149,7 +156,12 @@ On macOS, USB cameras run natively on the host while ROS 2 runs inside Docker an
    ```
 3. **Linux Machine (`pc2`) — Remote Camera Agent (optional for 6-camera split):**
    ```bash
-   uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/lablab.local:7447
+   # Generate pc2's real USB camera config once:
+   uv run cambridge init-config -o configs/pc2.yaml --machine-id pc2 --mode distributed
+
+   # Start pc2 agent connected to your macOS controller (`lablab.local:7447`):
+   uv run cambridge agent --config configs/pc2.yaml --machine pc2 --connect tcp/lablab.local:7447
+   # (Or with mock cameras: --config configs/distributed_2pc.yaml; add --full-stream to also bridge pc2 cams into ROS 2)
    ```
 4. **Verify live ROS 2 topics inside the Docker container:**
    ```bash
@@ -245,7 +257,7 @@ CamBridge continuously probes inter-machine clock skew in the UI (Green `< 2 ms`
 | Command | Description |
 | :--- | :--- |
 | `uv run cambridge devices [--include-mock] [--json]` | Discover connected cameras and persistent hardware IDs (`uniqueID` / `by-id` / `by-path`). |
-| `uv run cambridge init-config [-o cambridge.yaml] [--mock N]` | Auto-generate a starter YAML config from discovered cameras. |
+| `uv run cambridge init-config [-o configs/cambridge.yaml] [--ros2] [--mode distributed]` | Auto-generate a starter YAML config (1080p, 60s auto-save) from discovered cameras. |
 | `uv run cambridge run -c <cfg.yaml> [-p 8090] [--write-mp4]` | Run single-machine standalone capture + Web UI dashboard. |
 | `uv run cambridge record -c <cfg.yaml> [-d 10] [--write-mp4]` | Headless CLI synchronized recording. |
 | `uv run cambridge ctl -c <cfg.yaml> [-l pc1] [-p 8090]` | Run multi-PC Zenoh router + controller + Web UI (with optional local agent). |

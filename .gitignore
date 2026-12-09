@@ -13,3 +13,4 @@ recordings/
 *.mp4
 *.mkv
 *.jsonl
+configs/cambridge.yaml
