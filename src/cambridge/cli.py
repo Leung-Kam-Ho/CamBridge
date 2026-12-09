@@ -129,8 +129,8 @@ def init_config(
                     name=dev.name,
                     backend=dev.backend,  # type: ignore[arg-type]
                     device_id=dev.device_id,
-                    width=1280,
-                    height=720,
+                    width=1920,
+                    height=1080,
                     fps=30.0,
                     pixel_format="mjpeg",
                 )
@@ -484,7 +484,7 @@ def tui(
 
 @app.command("export-video")
 def export_video(
-    mcap_file: Path = typer.Argument(..., help="Input .mcap file to render into a composite MP4."),
+    mcap_file: Path = typer.Argument(..., help="Input .mcap file to render into MP4 video(s)."),
     output: Path | None = typer.Option(
         None,
         "--output",
@@ -492,16 +492,33 @@ def export_video(
         help="Destination .mp4 path (defaults to <mcap_stem>.mp4 alongside the MCAP).",
     ),
     fps: float = typer.Option(30.0, "--fps", help="Output video FPS."),
-    tile_width: int = typer.Option(640, "--tile-width", help="Width of each camera tile in px."),
-    tile_height: int = typer.Option(480, "--tile-height", help="Height of each camera tile in px."),
+    tile_width: int = typer.Option(
+        1920, "--tile-width", help="Width of each camera tile in px (default: 1920)."
+    ),
+    tile_height: int = typer.Option(
+        1080, "--tile-height", help="Height of each camera tile in px (default: 1080)."
+    ),
     cols: int | None = typer.Option(
-        None, "--cols", help="Number of grid columns (auto-selected if omitted)."
+        None, "--cols", help="Number of grid columns per video (auto-selected if omitted)."
+    ),
+    split: int | None = typer.Option(
+        None,
+        "--split",
+        help=(
+            "Split cameras across N synchronized MP4 files. Omit for auto 4K-safe splitting "
+            "(e.g. 6x 1080p -> two 3840x2160 MP4s); pass --split 1 to force one file."
+        ),
+    ),
+    per_camera: bool = typer.Option(
+        False,
+        "--per-camera",
+        help="Export one full-resolution MP4 per camera (all synced with the same HUD timestamp).",
     ),
     no_labels: bool = typer.Option(
         False, "--no-labels", help="Hide topic label bars at the top of each camera tile."
     ),
 ) -> None:
-    """Combine all cameras in an MCAP into a synchronized grid MP4 with ROS 2 overlay HUD."""
+    """Combine cameras in an MCAP into synchronized 1080p/4K MP4(s) with UTC & ROS 2 HUD."""
     out_path = output or mcap_file.with_suffix(".mp4")
     console.print(f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green] ...")
     res = export_mcap_to_mp4(
@@ -511,14 +528,19 @@ def export_video(
         tile_width=tile_width,
         tile_height=tile_height,
         cols=cols,
+        split=split,
+        per_camera=per_camera,
         show_tile_labels=not no_labels,
     )
     console.print(
-        f"[bold green]Exported[/bold green] {res['output_path']} "
-        f"({res['width']}x{res['height']} @ {res['fps']}fps, "
-        f"{res['frames_encoded']} frames, {res['duration_s']}s)"
+        f"[bold green]Exported[/bold green] {len(res['outputs'])} file(s) "
+        f"({res['frames_encoded']} frames @ {res['fps']}fps, {res['duration_s']}s):"
     )
-    console.print(f"  Cameras    : {', '.join(res['camera_topics'])}")
+    for item in res["outputs"]:
+        console.print(
+            f"  [green]{item['path']}[/green] ({item['width']}x{item['height']}) -> "
+            f"{', '.join(item['cameras'])}"
+        )
     if res["ros2_topics"]:
         console.print(f"  ROS 2 HUD  : {', '.join(res['ros2_topics'])}")
 

@@ -50,10 +50,12 @@ def _encode_joint_state_cdr(stamp_ns: int, names: list[str], positions: list[flo
 
 
 def test_format_joint_state_cdr() -> None:
-    raw = _encode_joint_state_cdr(1_735_000_000_000_000_000, ["j1", "j2"], [0.5, -1.25])
-    txt = format_ros2_message("sensor_msgs/msg/JointState", raw, 1)
+    stamp_ns = 1_735_000_000_123_000_000
+    raw = _encode_joint_state_cdr(stamp_ns, ["j1", "j2"], [0.5, -1.25])
+    txt, hdr_ns = format_ros2_message("sensor_msgs/msg/JointState", raw, 1)
     assert "j1=+0.500" in txt
     assert "j2=-1.250" in txt
+    assert hdr_ns == stamp_ns
 
 
 def test_export_mcap_to_composite_mp4(tmp_path: Path) -> None:

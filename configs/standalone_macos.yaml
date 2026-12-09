@@ -25,16 +25,16 @@ machines:
         backend: avfoundation
         # Replace with persistent uniqueID from `cambridge devices`:
         device_id: null
-        width: 1280
-        height: 720
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg
       - id: cam_1
         name: USB Camera 1
         backend: avfoundation
         device_id: null
-        width: 1280
-        height: 720
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg
         enabled: false
@@ -42,8 +42,8 @@ machines:
         name: USB Camera 2
         backend: avfoundation
         device_id: null
-        width: 1280
-        height: 720
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg
         enabled: false

@@ -32,8 +32,8 @@ class CameraConfig(BaseModel):
         default=None,
         description="Optional case-insensitive substring match against camera display name.",
     )
-    width: int = Field(default=1280, ge=160, le=7680)
-    height: int = Field(default=720, ge=120, le=4320)
+    width: int = Field(default=1920, ge=160, le=7680)
+    height: int = Field(default=1080, ge=120, le=4320)
     fps: float = Field(default=30.0, gt=0.0, le=240.0)
     pixel_format: PixelFormat = "mjpeg"
     jpeg_quality: int = Field(default=85, ge=10, le=100)
