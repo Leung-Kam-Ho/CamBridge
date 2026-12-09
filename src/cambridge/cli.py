@@ -12,6 +12,16 @@ import typer
 import uvicorn
 from mcap.reader import make_reader
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 
 from cambridge.capture import discover_all_devices
@@ -636,18 +646,36 @@ def export_video(
 ) -> None:
     """Combine cameras in an MCAP into synchronized 1080p/4K MP4(s) with UTC & ROS 2 HUD."""
     out_path = output or mcap_file.with_suffix(".mp4")
-    console.print(f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green] ...")
-    res = export_mcap_to_mp4(
-        mcap_path=mcap_file,
-        output_path=out_path,
-        fps=fps,
-        tile_width=tile_width,
-        tile_height=tile_height,
-        cols=cols,
-        split=split,
-        per_camera=per_camera,
-        show_tile_labels=not no_labels,
-    )
+    console.print(f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green]")
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TextColumn("•"),
+        TimeElapsedColumn(),
+        TextColumn("ETA"),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Exporting MP4", total=None)
+
+        def _update(done: int, total: int) -> None:
+            progress.update(task_id, total=total, completed=done)
+
+        res = export_mcap_to_mp4(
+            mcap_path=mcap_file,
+            output_path=out_path,
+            fps=fps,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            cols=cols,
+            split=split,
+            per_camera=per_camera,
+            show_tile_labels=not no_labels,
+            on_progress=_update,
+        )
     console.print(
         f"[bold green]Exported[/bold green] {len(res['outputs'])} file(s) "
         f"({res['frames_encoded']} frames @ {res['fps']}fps, {res['duration_s']}s):"

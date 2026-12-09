@@ -13,6 +13,7 @@ import logging
 import math
 import struct
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -327,6 +328,7 @@ def export_mcap_to_mp4(
     split: int | None = None,
     per_camera: bool = False,
     show_tile_labels: bool = True,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, object]:
     """Render all cameras + bottom-left UTC & ROS 2 HUD from an MCAP into 1 or more MP4s.
 
@@ -557,6 +559,8 @@ def export_mcap_to_mp4(
                         part.container.mux(packet)
 
                 frames_encoded += 1
+                if on_progress is not None:
+                    on_progress(frames_encoded, total_out_frames)
 
             for part in parts:
                 for packet in part.stream.encode():
