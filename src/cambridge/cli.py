@@ -24,6 +24,7 @@ from cambridge.config import (
     save_config,
 )
 from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
+from cambridge.exporter import export_mcap_to_mp4
 from cambridge.recorder import merge_mcap_files
 from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
 from cambridge.ui import CamBridgeTUI, create_app
@@ -479,6 +480,47 @@ def tui(
         CamBridgeTUI(controller=local_agent).run()
     finally:
         local_agent.stop()
+
+
+@app.command("export-video")
+def export_video(
+    mcap_file: Path = typer.Argument(..., help="Input .mcap file to render into a composite MP4."),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Destination .mp4 path (defaults to <mcap_stem>.mp4 alongside the MCAP).",
+    ),
+    fps: float = typer.Option(30.0, "--fps", help="Output video FPS."),
+    tile_width: int = typer.Option(640, "--tile-width", help="Width of each camera tile in px."),
+    tile_height: int = typer.Option(480, "--tile-height", help="Height of each camera tile in px."),
+    cols: int | None = typer.Option(
+        None, "--cols", help="Number of grid columns (auto-selected if omitted)."
+    ),
+    no_labels: bool = typer.Option(
+        False, "--no-labels", help="Hide topic label bars at the top of each camera tile."
+    ),
+) -> None:
+    """Combine all cameras in an MCAP into a synchronized grid MP4 with ROS 2 overlay HUD."""
+    out_path = output or mcap_file.with_suffix(".mp4")
+    console.print(f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green] ...")
+    res = export_mcap_to_mp4(
+        mcap_path=mcap_file,
+        output_path=out_path,
+        fps=fps,
+        tile_width=tile_width,
+        tile_height=tile_height,
+        cols=cols,
+        show_tile_labels=not no_labels,
+    )
+    console.print(
+        f"[bold green]Exported[/bold green] {res['output_path']} "
+        f"({res['width']}x{res['height']} @ {res['fps']}fps, "
+        f"{res['frames_encoded']} frames, {res['duration_s']}s)"
+    )
+    console.print(f"  Cameras    : {', '.join(res['camera_topics'])}")
+    if res["ros2_topics"]:
+        console.print(f"  ROS 2 HUD  : {', '.join(res['ros2_topics'])}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,122 @@
+"""Tests for the composite multi-camera + ROS 2 HUD MP4 exporter."""
+
+from __future__ import annotations
+
+import io
+import struct
+from pathlib import Path
+
+import av
+from mcap.writer import CompressionType, Writer
+from PIL import Image
+
+from cambridge.exporter import export_mcap_to_mp4, format_ros2_message
+from cambridge.recorder.cdr import (
+    ROS2_COMPRESSED_IMAGE_SCHEMA,
+    ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
+    encode_compressed_image_cdr,
+)
+
+
+def _encode_joint_state_cdr(stamp_ns: int, names: list[str], positions: list[float]) -> bytes:
+    sec, nsec = divmod(stamp_ns, 1_000_000_000)
+    buf = bytearray()
+    buf.extend(struct.pack("<iII", sec, nsec, 1))
+    buf.extend(b"\x00")
+    # align 4
+    while len(buf) % 4:
+        buf.append(0)
+    # string[] name
+    buf.extend(struct.pack("<I", len(names)))
+    for n in names:
+        nb = n.encode("utf-8") + b"\x00"
+        while len(buf) % 4:
+            buf.append(0)
+        buf.extend(struct.pack("<I", len(nb)))
+        buf.extend(nb)
+    # float64[] position
+    while len(buf) % 4:
+        buf.append(0)
+    buf.extend(struct.pack("<I", len(positions)))
+    if positions:
+        while len(buf) % 8:
+            buf.append(0)
+        buf.extend(struct.pack(f"<{len(positions)}d", *positions))
+    # velocity = [], effort = []
+    while len(buf) % 4:
+        buf.append(0)
+    buf.extend(struct.pack("<II", 0, 0))
+    return b"\x00\x01\x00\x00" + bytes(buf)
+
+
+def test_format_joint_state_cdr() -> None:
+    raw = _encode_joint_state_cdr(1_735_000_000_000_000_000, ["j1", "j2"], [0.5, -1.25])
+    txt = format_ros2_message("sensor_msgs/msg/JointState", raw, 1)
+    assert "j1=+0.500" in txt
+    assert "j2=-1.250" in txt
+
+
+def test_export_mcap_to_composite_mp4(tmp_path: Path) -> None:
+    mcap_path = tmp_path / "session.mcap"
+    mp4_path = tmp_path / "composite.mp4"
+
+    # Create a tiny valid JPEG
+    img_buf = io.BytesIO()
+    Image.new("RGB", (160, 120), (40, 120, 200)).save(img_buf, format="JPEG")
+    jpeg = img_buf.getvalue()
+
+    base_ns = 1_735_000_000_000_000_000
+    with mcap_path.open("wb") as f:
+        writer = Writer(f, compression=CompressionType.NONE)
+        writer.start(profile="ros2", library="test")
+        img_schema = writer.register_schema(
+            name=ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
+            encoding="ros2msg",
+            data=ROS2_COMPRESSED_IMAGE_SCHEMA.encode("utf-8"),
+        )
+        js_schema = writer.register_schema(
+            name="sensor_msgs/msg/JointState",
+            encoding="ros2msg",
+            data=b"std_msgs/Header header\nstring[] name\nfloat64[] position\n",
+        )
+        ch0 = writer.register_channel(
+            topic="/cam/c0/compressed", message_encoding="cdr", schema_id=img_schema
+        )
+        ch1 = writer.register_channel(
+            topic="/cam/c1/compressed", message_encoding="cdr", schema_id=img_schema
+        )
+        ch_js = writer.register_channel(
+            topic="/joint_states", message_encoding="cdr", schema_id=js_schema
+        )
+
+        for i in range(6):
+            ts = base_ns + i * 50_000_000
+            writer.add_message(
+                ch0, ts, encode_compressed_image_cdr(ts, "c0", "jpeg", jpeg), ts, i
+            )
+            writer.add_message(
+                ch1, ts, encode_compressed_image_cdr(ts, "c1", "jpeg", jpeg), ts, i
+            )
+            writer.add_message(
+                ch_js, ts, _encode_joint_state_cdr(ts, ["arm_j1"], [0.1 * i]), ts, i
+            )
+        writer.finish()
+
+    res = export_mcap_to_mp4(
+        mcap_path=mcap_path,
+        output_path=mp4_path,
+        fps=20.0,
+        tile_width=320,
+        tile_height=240,
+    )
+    assert mp4_path.exists()
+    assert res["width"] == 640
+    assert res["height"] == 240
+    assert res["frames_encoded"] >= 5
+    assert res["ros2_topics"] == ["/joint_states"]
+
+    with av.open(str(mp4_path), mode="r") as container:
+        decoded_frames = list(container.decode(video=0))
+        assert len(decoded_frames) >= 5
+        assert decoded_frames[0].width == 640
+        assert decoded_frames[0].height == 240
