@@ -141,6 +141,7 @@ class CamBridgeTUI(App[None]):
             "red" if clk_status == "error" else "yellow" if clk_status == "warn" else "green"
         )
 
+        mp = rec.get("merge_progress")
         if self._is_recording:
             segs = int(rec.get("segments_saved", 0))
             seg_txt = f" | {segs} segs saved" if segs > 0 else ""
@@ -148,6 +149,11 @@ class CamBridgeTUI(App[None]):
                 f"[bold red]● REC[/bold red] {rec.get('session_id') or ''} "
                 f"({float(rec.get('elapsed_s', 0.0)):.1f}s | "
                 f"{rec.get('frames_written', 0)} frames{seg_txt})"
+            )
+        elif isinstance(mp, dict) and mp.get("active"):
+            rec_txt = (
+                f"[bold cyan]⏳ {mp.get('detail', 'Merging...')} "
+                f"({float(mp.get('pct', 0.0)):.1f}%)[/bold cyan]"
             )
         else:
             rec_txt = "[green]IDLE[/green] — press [bold]r[/bold] to start synchronized recording"

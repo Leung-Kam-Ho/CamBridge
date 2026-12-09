@@ -103,6 +103,7 @@ class MultiHostOrchestrator:
         self._active_participants: list[str] = []
         self._active_started_mono: float = 0.0
         self._active_clock_offsets_ns: dict[str, int] = {}
+        self._merge_progress: dict[str, object] | None = None
         self._recent_sessions: deque[dict[str, object]] = deque(maxlen=20)
 
         self._stop_event = threading.Event()
@@ -340,6 +341,24 @@ class MultiHostOrchestrator:
         )
         return sid
 
+    def _set_merge_progress(
+        self,
+        phase: str,
+        done: int,
+        total: int,
+        detail: str,
+    ) -> None:
+        pct = round((100.0 * done / total), 1) if total > 0 else 0.0
+        with self._lock:
+            self._merge_progress = {
+                "active": True,
+                "phase": phase,
+                "done": done,
+                "total": total,
+                "pct": min(100.0, pct),
+                "detail": detail,
+            }
+
     def _pull_agent_mcaps(self, machine_id: str, session_id: str, dest_dir: Path) -> list[Path]:
         """Fetch all recorded MCAP segment(s) from an agent over Zenoh RPC (or reuse local)."""
         info = self.bus.call_rpc(
@@ -359,12 +378,16 @@ class MultiHostOrchestrator:
                 "size": info["size"],
             }
         ]
+        total_bytes_all = sum(int(e["size"]) for e in files_meta)
+        pulled_bytes_all = 0
         results: list[Path] = []
-        for entry in files_meta:
+
+        for seg_num, entry in enumerate(files_meta, start=1):
             file_idx = int(entry.get("index", 0))
             reported_path = Path(str(entry["path"]))
             total_size = int(entry["size"])
             if reported_path.exists() and reported_path.stat().st_size == total_size:
+                pulled_bytes_all += total_size
                 results.append(reported_path)
                 continue
 
@@ -388,6 +411,24 @@ class MultiHostOrchestrator:
                         break
                     out_f.write(chunk)
                     offset += len(chunk)
+                    pulled_bytes_all += len(chunk)
+                    self._set_merge_progress(
+                        phase="pulling",
+                        done=pulled_bytes_all,
+                        total=max(1, total_bytes_all),
+                        detail=(
+                            f"Pulling {machine_id} ({seg_num}/{len(files_meta)}): "
+                            f"{pulled_bytes_all / 1e6:.1f}/{total_bytes_all / 1e6:.1f} MB"
+                        ),
+                    )
+            logger.info(
+                "Pulled %s segment %d/%d (%s, %.1f MB)",
+                machine_id,
+                seg_num,
+                len(files_meta),
+                entry["filename"],
+                total_size / 1e6,
+            )
             results.append(local_dest)
         return results
 
@@ -439,29 +480,67 @@ class MultiHostOrchestrator:
         merge_info: dict[str, object] | None = None
 
         if should_merge and per_machine:
-            fetched_paths: list[Path] = []
-            merge_offsets: dict[str, int] = {}
-            chunks_dir = session_dir / "chunks"
-            for mid in participants:
-                if mid not in per_machine:
-                    continue
-                if not per_machine[mid].get("mcap_path") and not per_machine[mid].get("mcap_paths"):
-                    continue
-                for p in self._pull_agent_mcaps(mid, sid, chunks_dir):
-                    if p.exists():
-                        fetched_paths.append(p)
-                        if self.config.transport.apply_clock_offset_on_merge:
-                            merge_offsets[str(p)] = -offsets_ns.get(mid, 0)
-
-            if fetched_paths:
-                merged_out = session_dir / f"{sid}_merged.mcap"
-                merge_info = merge_mcap_files(
-                    fetched_paths,
-                    merged_out,
-                    time_offsets_ns=merge_offsets if merge_offsets else None,
-                    compression=self.config.recording.mcap_compression,
+            try:
+                self._set_merge_progress(
+                    phase="pulling",
+                    done=0,
+                    total=1,
+                    detail="Collecting recorded MCAP segments...",
                 )
-                merged_mcap_path = str(merged_out)
+                fetched_paths: list[Path] = []
+                merge_offsets: dict[str, int] = {}
+                chunks_dir = session_dir / "chunks"
+                for mid in participants:
+                    if mid not in per_machine:
+                        continue
+                    if not per_machine[mid].get("mcap_path") and not per_machine[mid].get(
+                        "mcap_paths"
+                    ):
+                        continue
+                    for p in self._pull_agent_mcaps(mid, sid, chunks_dir):
+                        if p.exists():
+                            fetched_paths.append(p)
+                            if self.config.transport.apply_clock_offset_on_merge:
+                                merge_offsets[str(p)] = -offsets_ns.get(mid, 0)
+
+                if fetched_paths:
+                    merged_out = session_dir / f"{sid}_merged.mcap"
+                    last_logged_decile = -1
+
+                    def _on_merge_progress(done: int, total: int) -> None:
+                        nonlocal last_logged_decile
+                        self._set_merge_progress(
+                            phase="merging",
+                            done=done,
+                            total=max(1, total),
+                            detail=(
+                                f"Merging {len(fetched_paths)} segments: "
+                                f"{done:,}/{total:,} msgs"
+                            ),
+                        )
+                        if total > 0:
+                            decile = int((done * 10) // total)
+                            if decile > last_logged_decile:
+                                last_logged_decile = decile
+                                logger.info(
+                                    "Merging %s: %d%% (%d/%d msgs)",
+                                    sid,
+                                    min(100, decile * 10),
+                                    done,
+                                    total,
+                                )
+
+                    merge_info = merge_mcap_files(
+                        fetched_paths,
+                        merged_out,
+                        time_offsets_ns=merge_offsets if merge_offsets else None,
+                        compression=self.config.recording.mcap_compression,
+                        on_progress=_on_merge_progress,
+                    )
+                    merged_mcap_path = str(merged_out)
+            finally:
+                with self._lock:
+                    self._merge_progress = None
 
         summary: dict[str, object] = {
             "session_id": sid,
@@ -583,6 +662,7 @@ class MultiHostOrchestrator:
                     "frames_dropped": total_rec_dropped,
                     "segments_saved": max_segments_saved,
                     "segment_duration_s": self.config.recording.segment_duration_s,
+                    "merge_progress": self._merge_progress,
                     "output_dir": self.config.recording.output_dir,
                     "write_mcap": self.config.recording.write_mcap,
                     "write_mp4": self.config.recording.write_mp4,

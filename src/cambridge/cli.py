@@ -366,7 +366,29 @@ def merge(
     console.print(f"Merging [bold]{len(resolved_inputs)}[/bold] MCAP file(s) sorted by name:")
     for p in resolved_inputs:
         console.print(f"  + {p}")
-    summary = merge_mcap_files(resolved_inputs, output, compression=compression)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TextColumn("•"),
+        TimeElapsedColumn(),
+        TextColumn("ETA"),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Merging MCAP", total=None)
+
+        def _on_merge_progress(done: int, total: int) -> None:
+            progress.update(task_id, total=total or None, completed=done)
+
+        summary = merge_mcap_files(
+            resolved_inputs,
+            output,
+            compression=compression,
+            on_progress=_on_merge_progress,
+        )
     console.print(
         f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']}"
     )

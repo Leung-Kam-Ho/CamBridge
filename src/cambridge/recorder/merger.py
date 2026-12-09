@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import heapq
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from mcap.reader import make_reader
@@ -47,6 +47,7 @@ def merge_mcap_files(
     output_path: str | Path,
     time_offsets_ns: dict[str, int] | None = None,
     compression: str = "none",
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, object]:
     """Merge multiple MCAP files into one time-sorted ROS 2 MCAP file.
 
@@ -56,6 +57,7 @@ def merge_mcap_files(
         time_offsets_ns: Optional mapping from input file path (or stem) to nanosecond offset
             to add to every message's log_time and publish_time.
         compression: Output MCAP chunk compression ("none", "lz4", or "zstd").
+        on_progress: Optional callback invoked with (messages_merged, total_expected_messages).
     """
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -65,6 +67,7 @@ def merge_mcap_files(
     iterators: list[Iterator[tuple[object, object, object]]] = []
     # Heap items: (adjusted_log_time, source_idx, msg_counter, schema, channel, message)
     heap: list[tuple[int, int, int, object, object, object]] = []
+    total_expected = 0
 
     try:
         for src_idx, src_path_raw in enumerate(input_paths):
@@ -72,6 +75,12 @@ def merge_mcap_files(
             f = src_path.open("rb")
             open_files.append(f)
             reader = make_reader(f)
+            try:
+                summary = reader.get_summary()
+                if summary is not None and summary.statistics is not None:
+                    total_expected += int(summary.statistics.message_count)
+            except Exception:
+                pass
             it = reader.iter_messages()
             iterators.append(it)
             offset = offsets.get(str(src_path), offsets.get(src_path.stem, 0))
@@ -83,10 +92,14 @@ def merge_mcap_files(
                     (message.log_time + offset, src_idx, 0, schema, channel, message),
                 )
 
+        if on_progress is not None:
+            on_progress(0, total_expected)
+
         schema_map: dict[tuple[str, str, bytes], int] = {}
         channel_map: dict[tuple[str, str, int], int] = {}
         topic_counts: dict[str, int] = {}
         total_messages = 0
+        progress_stride = max(1, min(250, total_expected // 100)) if total_expected > 0 else 250
 
         with out.open("wb") as out_f:
             writer = Writer(
@@ -133,6 +146,8 @@ def merge_mcap_files(
                 )
                 topic_counts[channel.topic] = topic_counts.get(channel.topic, 0) + 1
                 total_messages += 1
+                if on_progress is not None and (total_messages % progress_stride == 0):
+                    on_progress(total_messages, max(total_expected, total_messages))
 
                 nxt = next(iterators[src_idx], None)
                 if nxt is not None:
@@ -159,6 +174,9 @@ def merge_mcap_files(
                 },
             )
             writer.finish()
+
+        if on_progress is not None:
+            on_progress(total_messages, max(total_expected, total_messages))
 
         metadata_path = write_ros2_bag_metadata(out)
         return {

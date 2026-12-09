@@ -98,6 +98,32 @@
       margin-bottom: 16px;
     }
     .machines-bar.visible { display: flex; }
+    .merge-banner {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 16px;
+      padding: 12px 16px;
+      background: var(--panel);
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      border-radius: 10px;
+      font-size: 0.84rem;
+    }
+    .merge-banner.visible { display: flex; }
+    .merge-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: var(--panel-2);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #38bdf8, #22c55e);
+      transition: width 0.2s ease;
+    }
     .machine-chip {
       display: inline-flex;
       align-items: center;
@@ -234,6 +260,13 @@
 
   <main>
     <section class="machines-bar" id="machines-bar"></section>
+    <section class="merge-banner" id="merge-banner">
+      <div class="merge-top">
+        <strong id="merge-detail">Merging MCAP segments...</strong>
+        <span class="mono" id="merge-pct">0%</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="merge-fill"></div></div>
+    </section>
     <div class="cam-grid" id="cam-grid"></div>
 
     <section class="sessions ros2-panel" id="ros2-panel">
@@ -420,11 +453,28 @@
         const segs = Number(data.recording.segments_saved || 0);
         const segTxt = segs > 0 ? ` • ${segs} saved` : "";
         recStatus.textContent = `REC ${data.recording.elapsed_s.toFixed(1)}s • ${data.recording.frames_written} frames${segTxt}`;
+      } else if (data.recording.merge_progress && data.recording.merge_progress.active) {
+        recBtn.textContent = "⏳ Merging...";
+        recBtn.classList.add("active");
+        recDot.className = "dot warn";
+        recStatus.textContent = `${data.recording.merge_progress.phase} (${Number(data.recording.merge_progress.pct || 0).toFixed(0)}%)`;
       } else {
         recBtn.textContent = "● Start Recording [R]";
         recBtn.classList.remove("active");
         recDot.className = "dot";
         recStatus.textContent = "Idle";
+      }
+
+      const mergeBanner = document.getElementById("merge-banner");
+      const mp = data.recording.merge_progress;
+      if (mp && mp.active) {
+        mergeBanner.classList.add("visible");
+        const pct = Number(mp.pct || 0);
+        document.getElementById("merge-detail").textContent = mp.detail || "Merging segments...";
+        document.getElementById("merge-pct").textContent = `${pct.toFixed(1)}%`;
+        document.getElementById("merge-fill").style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      } else {
+        mergeBanner.classList.remove("visible");
       }
 
       ensureCameraCards(data.cameras);
