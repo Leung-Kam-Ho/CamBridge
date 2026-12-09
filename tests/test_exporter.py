@@ -195,3 +195,50 @@ def test_export_split_into_two_mp4_files(tmp_path: Path) -> None:
         assert p.exists()
         assert p.stat().st_size > 0
         assert len(item["cameras"]) == 2
+
+
+def test_parallel_multi_worker_export_and_concat(tmp_path: Path) -> None:
+    mcap_path = tmp_path / "long.mcap"
+    mp4_path = tmp_path / "parallel.mp4"
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (160, 120), (120, 80, 200)).save(img_buf, format="JPEG")
+    jpeg = img_buf.getvalue()
+
+    base_ns = 1_735_000_000_000_000_000
+    with mcap_path.open("wb") as f:
+        writer = Writer(f, compression=CompressionType.NONE)
+        writer.start(profile="ros2", library="test")
+        img_schema = writer.register_schema(
+            name=ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
+            encoding="ros2msg",
+            data=ROS2_COMPRESSED_IMAGE_SCHEMA.encode("utf-8"),
+        )
+        ch0 = writer.register_channel(
+            topic="/cam/c0/compressed", message_encoding="cdr", schema_id=img_schema
+        )
+        for i in range(60):
+            ts = base_ns + i * 33_333_333
+            writer.add_message(
+                ch0, ts, encode_compressed_image_cdr(ts, "c0", "jpeg", jpeg), ts, i
+            )
+        writer.finish()
+
+    progress_updates: list[tuple[int, int]] = []
+    res = export_mcap_to_mp4(
+        mcap_path=mcap_path,
+        output_path=mp4_path,
+        fps=30.0,
+        tile_width=320,
+        tile_height=240,
+        workers=3,
+        on_progress=lambda d, t: progress_updates.append((d, t)),
+    )
+    assert res["workers"] == 3
+    assert mp4_path.exists()
+    assert progress_updates[-1][0] == progress_updates[-1][1]
+
+    with av.open(str(mp4_path), mode="r") as container:
+        decoded_frames = list(container.decode(video=0))
+        assert len(decoded_frames) == res["frames_encoded"]
+        assert len(decoded_frames) >= 58

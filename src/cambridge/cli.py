@@ -662,6 +662,12 @@ def export_video(
         "--per-camera",
         help="Export one full-resolution MP4 per camera (all synced with the same HUD timestamp).",
     ),
+    workers: int | None = typer.Option(
+        None,
+        "--workers",
+        "-w",
+        help="Parallel worker processes (default: auto up to 8 CPU cores; 1 for single-process).",
+    ),
     no_labels: bool = typer.Option(
         False, "--no-labels", help="Hide topic label bars at the top of each camera tile."
     ),
@@ -696,11 +702,13 @@ def export_video(
             split=split,
             per_camera=per_camera,
             show_tile_labels=not no_labels,
+            workers=workers,
             on_progress=_update,
         )
     console.print(
         f"[bold green]Exported[/bold green] {len(res['outputs'])} file(s) "
-        f"({res['frames_encoded']} frames @ {res['fps']}fps, {res['duration_s']}s):"
+        f"({res['frames_encoded']} frames @ {res['fps']}fps, {res['duration_s']}s, "
+        f"workers={res['workers']}):"
     )
     for item in res["outputs"]:
         console.print(

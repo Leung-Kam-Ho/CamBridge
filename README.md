@@ -204,8 +204,11 @@ uv run cambridge inspect recordings/<session_id>/<session_id>_merged.mcap
 Defaults to full **`1920×1080` per camera tile** and **automatically splits into 4K UHD (`3840×2160`) MP4s** when needed (e.g., 6 × 1080p cameras → two synchronized 4K files `_part1.mp4` and `_part2.mp4` with identical start timestamp, frame count, UTC clock, and bottom-left ROS 2 message HUD):
 
 ```bash
-# Default: 1920x1080 per camera, auto 4K-safe split (6 cams -> 2x 3840x2160 MP4s):
+# Default: 1920x1080 per camera, auto 4K-safe split (6 cams -> 2x 3840x2160 MP4s), auto multi-core parallel:
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap
+
+# Tune worker count explicitly (defaults to min(8, cpu_count); pass -w 1 for single-process):
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap --workers 8
 
 # Export one individual 1920x1080 MP4 per camera (all synced with the same HUD timestamp):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap --per-camera
