@@ -48,4 +48,14 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml u
 uv run cambridge ros2-bridge --config configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
 ```
 
-Every recorded and merged `.mcap` automatically writes a sibling ROS 2 `metadata.yaml`, so you can replay sessions directly with `ros2 bag play <session_dir>` or `ros2 bag play <file>.mcap`, or inspect them natively in Foxglove Studio.
+### 4. Terminal TUI Mode (SSH / Headless)
+
+```bash
+# Attach to any running CamBridge Web UI / controller (press R to start/stop, Q to quit):
+uv run cambridge tui --url http://127.0.0.1:8090
+
+# Or run standalone cameras directly inside the TUI:
+uv run cambridge tui --config configs/standalone_mock.yaml
+```
+
+Every recorded and merged `.mcap` automatically writes a sibling ROS 2 `metadata.yaml`, so you can replay sessions directly with `ros2 bag play <session_dir>` or `ros2 bag play <file>.mcap`, or inspect them natively in Foxglove Studio. Add `calibration_file: configs/sample_calibration.yaml` to any camera to also record and publish synchronized `sensor_msgs/msg/CameraInfo`.

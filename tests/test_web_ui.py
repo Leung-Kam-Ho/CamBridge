@@ -42,6 +42,20 @@ def test_web_ui_endpoints_and_recording_lifecycle(tmp_path: Path) -> None:
         assert snap.headers["content-type"] == "image/jpeg"
         assert snap.content[:2] == b"\xff\xd8"
 
+        # Multiplexed WebSocket preview stream delivers all cameras over one socket
+        seen_ws_cams: set[str] = set()
+        with client.websocket_connect("/ws/previews") as ws:
+            for _ in range(10):
+                pkt = ws.receive_bytes()
+                id_len = int.from_bytes(pkt[:2], "big")
+                cid = pkt[2 : 2 + id_len].decode("utf-8")
+                jpeg = pkt[2 + id_len :]
+                assert jpeg[:2] == b"\xff\xd8"
+                seen_ws_cams.add(cid)
+                if seen_ws_cams == {"cam_0", "cam_1"}:
+                    break
+        assert seen_ws_cams == {"cam_0", "cam_1"}
+
         # Start and stop recording through HTTP API
         start_resp = client.post("/api/recording/start", json={"session_id": "ui_test_session"})
         assert start_resp.status_code == 200

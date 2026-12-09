@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 
+from cambridge.calibration import CameraCalibration, load_calibration_yaml
 from cambridge.capture import CameraBackend, create_backend
 from cambridge.config import CamBridgeConfig, CameraConfig, MachineConfig, RecordingConfig
 from cambridge.protocol import CameraStats, CapturedFrame
@@ -40,13 +41,21 @@ class CameraRunner:
         self._error: str | None = None
         self._frames_captured = 0
         self._recorder_dropped = 0
+        self._reconnects = 0
+        self._started_mono: float = 0.0
+        self._last_frame_mono: float = 0.0
+        self._last_reconnect_attempt_mono: float = 0.0
         self._recent_times: deque[int] = deque(maxlen=120)
         self._recent_bytes: deque[tuple[int, int]] = deque(maxlen=120)
 
     def start(self) -> None:
+        now = time.monotonic()
         with self._lock:
             self._status = "starting"
             self._error = None
+            self._started_mono = now
+            self._last_frame_mono = 0.0
+            self._last_reconnect_attempt_mono = now
         try:
             backend = create_backend(self.config, self.machine_id)
             self._backend = backend
@@ -58,6 +67,38 @@ class CameraRunner:
             with self._lock:
                 self._status = "error"
                 self._error = str(exc)
+
+    def restart(self, reason: str) -> None:
+        """Stop a failed or stalled camera backend and attempt clean recovery."""
+        logger.warning("Reconnecting camera %s (%s)", self.config.id, reason)
+        backend = self._backend
+        self._backend = None
+        if backend is not None:
+            try:
+                backend.stop()
+            except Exception:
+                logger.debug("Error stopping stalled camera %s during reconnect", self.config.id)
+        with self._lock:
+            self._reconnects += 1
+            self._status = "reconnecting"
+            self._error = reason
+            self._last_reconnect_attempt_mono = time.monotonic()
+        self.start()
+
+    def needs_reconnect(self, stall_timeout_s: float, reconnect_interval_s: float) -> str | None:
+        """Return a reason string if this camera is stalled or errored and ready to retry."""
+        now = time.monotonic()
+        with self._lock:
+            if self._status in ("idle", "stopped"):
+                return None
+            if (now - self._last_reconnect_attempt_mono) < reconnect_interval_s:
+                return None
+            if self._status == "error":
+                return self._error or "backend error"
+            ref_t = self._last_frame_mono if self._last_frame_mono > 0 else self._started_mono
+            if ref_t > 0 and (now - ref_t) >= stall_timeout_s:
+                return f"no frames for {now - ref_t:.1f}s"
+            return None
 
     def stop(self) -> None:
         backend = self._backend
@@ -81,10 +122,12 @@ class CameraRunner:
             self._latest_frame = frame
             self._latest_seq = frame.seq
             self._frames_captured += 1
+            self._last_frame_mono = time.monotonic()
             self._recent_times.append(now_mono)
             self._recent_bytes.append((now_mono, len(frame.data)))
-            if self._status == "starting":
+            if self._status in ("starting", "reconnecting"):
                 self._status = "streaming"
+                self._error = None
             self._frame_cond.notify_all()
 
         if self._sink is not None:
@@ -150,6 +193,7 @@ class CameraRunner:
                 frames_dropped=total_drops,
                 drop_rate_pct=drop_pct,
                 bandwidth_mbps=bw_mbps,
+                reconnects=self._reconnects,
                 width=latest.width if latest else self.config.width,
                 height=latest.height if latest else self.config.height,
                 codec=latest.codec if latest else self.config.pixel_format,
@@ -173,7 +217,10 @@ class LocalAgent:
         self._recorder: SessionRecorder | None = None
         self._recent_sessions: deque[SessionSummary] = deque(maxlen=20)
         self._runners: dict[str, CameraRunner] = {}
+        self._calibrations: dict[str, tuple[str, CameraCalibration]] = {}
         self._on_frame_hook = on_frame_hook
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
 
         for cam_cfg in self.machine.cameras:
             if cam_cfg.enabled:
@@ -182,6 +229,17 @@ class LocalAgent:
                     machine_id=self.machine.id,
                     on_frame_sink=self._dispatch_frame,
                 )
+                if cam_cfg.calibration_file:
+                    try:
+                        calib = load_calibration_yaml(cam_cfg.calibration_file)
+                        info_topic = cam_cfg.camera_info_topic or f"/cam/{cam_cfg.id}/camera_info"
+                        self._calibrations[cam_cfg.id] = (info_topic, calib)
+                    except Exception:
+                        logger.exception(
+                            "Failed loading calibration file '%s' for camera %s",
+                            cam_cfg.calibration_file,
+                            cam_cfg.id,
+                        )
 
     @property
     def camera_ids(self) -> list[str]:
@@ -196,12 +254,40 @@ class LocalAgent:
         return self._runners.get(camera_id)
 
     def start(self) -> None:
-        """Start all configured camera capture streams."""
+        """Start all configured camera capture streams and auto-reconnect watchdog."""
         for runner in self._runners.values():
             runner.start()
+        if self.config.watchdog.enabled and self._watchdog_thread is None:
+            self._watchdog_stop.clear()
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                name=f"cam-watchdog-{self.machine.id}",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def _watchdog_loop(self) -> None:
+        stall_s = self.config.watchdog.stall_timeout_s
+        retry_s = self.config.watchdog.reconnect_interval_s
+        poll_s = min(0.5, retry_s)
+        while not self._watchdog_stop.is_set():
+            for runner in self._runners.values():
+                if self._watchdog_stop.is_set():
+                    break
+                reason = runner.needs_reconnect(
+                    stall_timeout_s=stall_s,
+                    reconnect_interval_s=retry_s,
+                )
+                if reason is not None:
+                    runner.restart(reason)
+            self._watchdog_stop.wait(timeout=poll_s)
 
     def stop(self) -> None:
-        """Stop active recording (if any) and stop all camera capture streams."""
+        """Stop watchdog, active recording (if any), and all camera capture streams."""
+        self._watchdog_stop.set()
+        if self._watchdog_thread is not None:
+            self._watchdog_thread.join(timeout=2.0)
+            self._watchdog_thread = None
         if self.is_recording:
             self.stop_recording()
         for runner in self._runners.values():
@@ -248,6 +334,7 @@ class LocalAgent:
                 recording_config=rec_cfg,
                 target_fps_map=fps_map,
                 start_barrier_ns=start_barrier_ns,
+                calibrations=self._calibrations,
             )
             logger.info("Started recording session %s", sid)
             return sid

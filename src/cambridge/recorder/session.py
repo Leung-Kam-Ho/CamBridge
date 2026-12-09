@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from cambridge.calibration import CameraCalibration
 from cambridge.config import RecordingConfig
 from cambridge.protocol import CapturedFrame
 from cambridge.recorder.mcap_writer import McapCameraWriter
@@ -71,6 +72,7 @@ class SessionRecorder:
         target_fps_map: dict[str, float] | None = None,
         max_queue_size: int = 256,
         start_barrier_ns: int | None = None,
+        calibrations: dict[str, tuple[str, CameraCalibration]] | None = None,
     ) -> None:
         self.session_id = session_id
         self.machine_id = machine_id
@@ -100,6 +102,7 @@ class SessionRecorder:
                     "started_wall_ns": str(self._started_wall_ns),
                     "mode": recording_config.mode,
                 },
+                calibrations=calibrations,
             )
 
         self._mp4_writer: Mp4CameraWriter | None = None

@@ -26,7 +26,7 @@ from cambridge.config import (
 from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
 from cambridge.recorder import merge_mcap_files
 from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
-from cambridge.ui import create_app
+from cambridge.ui import CamBridgeTUI, create_app
 
 app = typer.Typer(
     name="cambridge",
@@ -447,6 +447,38 @@ def ros2_bridge(
     finally:
         bridge.stop()
         console.print(f"[yellow]ROS 2 Bridge {bridge.bridge_id} stopped.[/yellow]")
+
+
+@app.command()
+def tui(
+    url: str | None = typer.Option(
+        None,
+        "--url",
+        "-u",
+        help="Attach to a running CamBridge Web UI / controller (e.g. http://127.0.0.1:8090).",
+    ),
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Run embedded standalone cameras from YAML config."
+    ),
+    mock: int | None = typer.Option(
+        None, "--mock", help="Run embedded standalone TUI with N synthetic mock cameras."
+    ),
+    machine: str | None = typer.Option(None, "--machine", "-m", help="Machine ID from config."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Launch the interactive Textual TUI for terminal / SSH monitoring and recording."""
+    _setup_logging(verbose)
+    if url is not None:
+        CamBridgeTUI(url=url).run()
+        return
+
+    cfg = _resolve_config(config=config, mock=mock)
+    local_agent = LocalAgent(cfg, machine_id=machine)
+    local_agent.start()
+    try:
+        CamBridgeTUI(controller=local_agent).run()
+    finally:
+        local_agent.stop()
 
 
 if __name__ == "__main__":

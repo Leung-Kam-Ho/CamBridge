@@ -20,8 +20,9 @@ from typing import Any
 from PIL import Image
 
 from cambridge.capture.base import CameraBackend, FrameCallback
+from cambridge.capture.h264_encoder import HardwareH264Encoder
 from cambridge.config import CameraConfig
-from cambridge.protocol import CameraDeviceInfo, CapturedFrame
+from cambridge.protocol import CameraDeviceInfo, CapturedFrame, CodecType
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,7 @@ class AVFoundationCameraBackend(CameraBackend):
         self._on_frame: FrameCallback | None = None
         self._seq: int = 0
         self._passthrough_jpeg: bool = False
+        self._h264_encoder: HardwareH264Encoder | None = None
 
     def _resolve_device(self, AVFoundation: Any) -> Any:
         if self.config.device_id:
@@ -265,7 +267,7 @@ class AVFoundationCameraBackend(CameraBackend):
 
         device = self._resolve_device(AVFoundation)
         best_fmt, is_jpeg = self._select_best_format(device, CoreMedia)
-        self._passthrough_jpeg = is_jpeg
+        self._passthrough_jpeg = is_jpeg and (self.config.pixel_format != "h264")
 
         session = AVFoundation.AVCaptureSession.alloc().init()
         session.beginConfiguration()
@@ -354,12 +356,17 @@ class AVFoundationCameraBackend(CameraBackend):
         delta_ns = int((host_now_s - pts_s) * 1_000_000_000) if pts_s > 0 else 0
         wall_ns = now_wall_ns - delta_ns if 0 <= delta_ns < 500_000_000 else now_wall_ns
 
-        jpeg_bytes: bytes | None = None
+        payload_bytes: bytes | None = None
+        codec: CodecType = "jpeg"
         width = self.config.width
         height = self.config.height
 
         # Fast path: compressed JPEG CMBlockBuffer (zero decode!)
-        block_buf = CoreMedia.CMSampleBufferGetDataBuffer(sample_buffer)
+        block_buf = (
+            CoreMedia.CMSampleBufferGetDataBuffer(sample_buffer)
+            if self._passthrough_jpeg
+            else None
+        )
         if block_buf is not None:
             length = CoreMedia.CMBlockBufferGetDataLength(block_buf)
             if length > 0:
@@ -367,14 +374,14 @@ class AVFoundationCameraBackend(CameraBackend):
                     block_buf, 0, length, bytearray(length)
                 )
                 if status == 0:
-                    jpeg_bytes = bytes(data_out)
+                    payload_bytes = bytes(data_out)
                     fmt_desc = CoreMedia.CMSampleBufferGetFormatDescription(sample_buffer)
                     if fmt_desc is not None:
                         dims = CoreMedia.CMVideoFormatDescriptionGetDimensions(fmt_desc)
                         width, height = int(dims.width), int(dims.height)
 
-        # Fallback path: CVPixelBuffer (32BGRA -> JPEG)
-        if jpeg_bytes is None:
+        # Fallback / H.264 path: CVPixelBuffer (32BGRA -> JPEG or VideoToolbox H.264)
+        if payload_bytes is None:
             pixel_buf = CoreMedia.CMSampleBufferGetImageBuffer(sample_buffer)
             if pixel_buf is None:
                 return
@@ -392,13 +399,30 @@ class AVFoundationCameraBackend(CameraBackend):
                 img = Image.frombuffer(
                     "RGB", (width, height), raw_view, "raw", "BGRX", bytes_per_row, 1
                 )
-                out_buf = io.BytesIO()
-                img.save(out_buf, format="JPEG", quality=self.config.jpeg_quality)
-                jpeg_bytes = out_buf.getvalue()
+                if self.config.pixel_format == "h264":
+                    if (
+                        self._h264_encoder is None
+                        or self._h264_encoder.width != width
+                        or self._h264_encoder.height != height
+                    ):
+                        if self._h264_encoder is not None:
+                            self._h264_encoder.close()
+                        self._h264_encoder = HardwareH264Encoder(
+                            width=width,
+                            height=height,
+                            fps=self.config.fps,
+                            bit_rate=self.config.h264_bitrate,
+                        )
+                    payload_bytes = self._h264_encoder.encode_image(img)
+                    codec = "h264"
+                else:
+                    out_buf = io.BytesIO()
+                    img.save(out_buf, format="JPEG", quality=self.config.jpeg_quality)
+                    payload_bytes = out_buf.getvalue()
             finally:
                 Quartz.CVPixelBufferUnlockBaseAddress(pixel_buf, Quartz.kCVPixelBufferLock_ReadOnly)
 
-        if not jpeg_bytes:
+        if not payload_bytes:
             return
 
         frame = CapturedFrame(
@@ -410,8 +434,8 @@ class AVFoundationCameraBackend(CameraBackend):
             hw_pts_ns=hw_pts_ns,
             width=width,
             height=height,
-            codec="jpeg",
-            data=jpeg_bytes,
+            codec=codec,
+            data=payload_bytes,
             frame_id=self.config.frame_id or f"{self.config.id}_optical_frame",
             topic=self.config.topic or f"/cam/{self.config.id}/compressed",
         )
@@ -426,6 +450,9 @@ class AVFoundationCameraBackend(CameraBackend):
             except Exception:
                 logger.exception("Error stopping AVFoundation capture session")
             self._session = None
+        if self._h264_encoder is not None:
+            self._h264_encoder.close()
+            self._h264_encoder = None
         self._delegate = None
         self._queue = None
         self._on_frame = None

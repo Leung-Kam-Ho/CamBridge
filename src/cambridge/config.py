@@ -37,7 +37,10 @@ class CameraConfig(BaseModel):
     fps: float = Field(default=30.0, gt=0.0, le=240.0)
     pixel_format: PixelFormat = "mjpeg"
     jpeg_quality: int = Field(default=85, ge=10, le=100)
+    h264_bitrate: int = Field(default=8_000_000, ge=500_000, le=100_000_000)
     topic: str | None = None
+    camera_info_topic: str | None = None
+    calibration_file: str | None = None
     frame_id: str | None = None
     enabled: bool = True
 
@@ -47,6 +50,8 @@ class CameraConfig(BaseModel):
             self.name = self.id
         if self.topic is None:
             self.topic = f"/cam/{self.id}/compressed"
+        if self.camera_info_topic is None:
+            self.camera_info_topic = f"/cam/{self.id}/camera_info"
         if self.frame_id is None:
             self.frame_id = f"{self.id}_optical_frame"
         return self
@@ -90,6 +95,14 @@ class ClockConfig(BaseModel):
     error_offset_ms: float = 10.0
 
 
+class WatchdogConfig(BaseModel):
+    """Automatic camera disconnect/stall recovery settings."""
+
+    enabled: bool = True
+    stall_timeout_s: float = Field(default=3.0, gt=0.2, le=60.0)
+    reconnect_interval_s: float = Field(default=2.0, gt=0.1, le=60.0)
+
+
 class UIConfig(BaseModel):
     """Web UI server settings."""
 
@@ -119,6 +132,7 @@ class CamBridgeConfig(BaseModel):
     recording: RecordingConfig = Field(default_factory=RecordingConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
     clock: ClockConfig = Field(default_factory=ClockConfig)
+    watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
     ros2: ROS2Config = Field(default_factory=ROS2Config)
     transport: TransportConfig = Field(default_factory=TransportConfig)
     machines: list[MachineConfig] = Field(default_factory=list)

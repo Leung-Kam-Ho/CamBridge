@@ -7,6 +7,7 @@ MultiHostOrchestrator (multi-PC distributed Zenoh mode).
 from __future__ import annotations
 
 import asyncio
+import struct
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -86,6 +87,11 @@ def create_app(
         if runner is None:
             return False
         return runner.get_stats().status in ("starting", "streaming", "recording")
+
+    def _list_camera_ids(self_unused: None = None) -> list[str]:
+        if is_orchestrator:
+            return [str(c["camera_id"]) for c in controller.get_snapshot().get("cameras", [])]
+        return list(controller.camera_ids)
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -175,6 +181,37 @@ def create_app(
             while True:
                 await ws.send_json(controller.get_snapshot())
                 await asyncio.sleep(0.25)
+        except WebSocketDisconnect:
+            return
+
+    @app.websocket("/ws/previews")
+    async def previews_ws(ws: WebSocket) -> None:
+        """Multiplex live JPEG previews for all local and remote cameras over one WebSocket.
+
+        Avoids the browser HTTP/1.1 6-connection-per-origin limit when viewing 6+ cameras.
+        Binary packet layout: uint16 big-endian cam_id_len | utf-8 cam_id | raw JPEG bytes.
+        """
+        await ws.accept()
+        interval = 1.0 / max(1.0, config.ui.preview_max_fps)
+        last_seqs: dict[str, int] = {}
+        try:
+            while True:
+                t0 = time.monotonic()
+                for cam_id in _list_camera_ids():
+                    frame = _get_latest_frame(cam_id)
+                    if frame is None or frame.codec != "jpeg":
+                        continue
+                    if last_seqs.get(cam_id) == frame.seq:
+                        continue
+                    last_seqs[cam_id] = frame.seq
+                    cid_b = cam_id.encode("utf-8")
+                    packet = struct.pack("!H", len(cid_b)) + cid_b + frame.data
+                    await ws.send_bytes(packet)
+                sleep_s = interval - (time.monotonic() - t0)
+                if sleep_s > 0.005:
+                    await asyncio.sleep(sleep_s)
+                else:
+                    await asyncio.sleep(0.005)
         except WebSocketDisconnect:
             return
 

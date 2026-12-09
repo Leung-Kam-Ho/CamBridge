@@ -125,14 +125,38 @@
     }
     .cam-header {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
+      flex-direction: column;
+      gap: 6px;
       padding: 10px 14px;
       border-bottom: 1px solid var(--border);
       font-size: 0.88rem;
     }
-    .cam-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-    .cam-topic { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; color: var(--muted); }
+    .cam-header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .cam-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cam-meta-pills { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .cam-topic {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .cam-preview {
       position: relative;
       background: #020617;
@@ -264,16 +288,21 @@
         card.id = `card-${cam.camera_id}`;
         card.innerHTML = `
           <div class="cam-header">
-            <div class="cam-title">
-              <span class="dot" id="dot-${cam.camera_id}"></span>
-              <span>${cam.name}</span>
-              <span class="pill">${cam.machine_id}</span>
-              <span class="pill">${cam.width}x${cam.height} ${cam.codec.toUpperCase()}</span>
+            <div class="cam-header-row">
+              <div class="cam-title">
+                <span class="dot" id="dot-${cam.camera_id}"></span>
+                <span>${cam.name}</span>
+              </div>
+              <div class="cam-meta-pills">
+                <span class="pill">${cam.machine_id}</span>
+                <span class="pill">${cam.width}x${cam.height} ${cam.codec.toUpperCase()}</span>
+                <span class="pill" id="reconn-${cam.camera_id}" style="display:none"></span>
+              </div>
             </div>
-            <span class="cam-topic">${cam.topic}</span>
+            <div class="cam-topic">${cam.topic}</div>
           </div>
           <div class="cam-preview">
-            <img src="/api/cameras/${cam.camera_id}/mjpeg" alt="${cam.name}" />
+            <img id="img-${cam.camera_id}" alt="${cam.name}" />
             <div class="cam-error" id="err-${cam.camera_id}" style="display:none"></div>
           </div>
           <div class="cam-stats">
@@ -396,6 +425,15 @@
         document.getElementById(`cnt-${cam.camera_id}`).textContent = `${cam.frames_captured}`;
         document.getElementById(`drp-${cam.camera_id}`).textContent = `${cam.drop_rate_pct.toFixed(2)}% (${cam.frames_dropped})`;
         document.getElementById(`bw-${cam.camera_id}`).textContent = `${cam.bandwidth_mbps.toFixed(1)} Mbps`;
+        const reconnEl = document.getElementById(`reconn-${cam.camera_id}`);
+        if (reconnEl) {
+          if ((cam.reconnects || 0) > 0) {
+            reconnEl.style.display = "inline-flex";
+            reconnEl.textContent = `↻ ${cam.reconnects}`;
+          } else {
+            reconnEl.style.display = "none";
+          }
+        }
       }
 
       const tbody = document.getElementById("sessions-body");
@@ -437,6 +475,37 @@
       }
     });
 
+    const previewUrls = new Map();
+
+    function connectPreviewsWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws/previews`);
+      ws.binaryType = "arraybuffer";
+      const decoder = new TextDecoder();
+
+      ws.onmessage = (evt) => {
+        if (!(evt.data instanceof ArrayBuffer) || evt.data.byteLength < 3) return;
+        const view = new DataView(evt.data);
+        const idLen = view.getUint16(0, false);
+        if (evt.data.byteLength < 2 + idLen) return;
+        const camId = decoder.decode(new Uint8Array(evt.data, 2, idLen));
+        const img = document.getElementById(`img-${camId}`);
+        if (!img) return;
+        const jpegSlice = new Uint8Array(evt.data, 2 + idLen);
+        const blob = new Blob([jpegSlice], { type: "image/jpeg" });
+        const nextUrl = URL.createObjectURL(blob);
+        const prevUrl = previewUrls.get(camId);
+        previewUrls.set(camId, nextUrl);
+        img.src = nextUrl;
+        if (prevUrl) {
+          URL.revokeObjectURL(prevUrl);
+        }
+      };
+      ws.onclose = () => {
+        setTimeout(connectPreviewsWS, 1000);
+      };
+    }
+
     function connectWS() {
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
@@ -446,6 +515,7 @@
 
     fetch("/api/status").then(r => r.json()).then(applySnapshot).catch(() => {});
     connectWS();
+    connectPreviewsWS();
   </script>
 </body>
 </html>

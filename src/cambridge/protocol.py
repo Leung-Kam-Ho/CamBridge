@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 CodecType = Literal["jpeg", "h264"]
-CameraStatus = Literal["idle", "starting", "streaming", "recording", "error", "stopped"]
+CameraStatus = Literal[
+    "idle", "starting", "streaming", "recording", "reconnecting", "error", "stopped"
+]
 
 # Compact binary packet header for zero-overhead transport (Zenoh / IPC):
 # Magic (4s = b"CBRG"), Version (B=1), Codec (B: 1=jpeg, 2=h264), Reserved (H=0),
@@ -82,6 +84,7 @@ class CameraStats:
     frames_dropped: int = 0
     drop_rate_pct: float = 0.0
     bandwidth_mbps: float = 0.0
+    reconnects: int = 0
     width: int = 0
     height: int = 0
     codec: str = "jpeg"
@@ -102,6 +105,7 @@ class CameraStats:
             "frames_dropped": self.frames_dropped,
             "drop_rate_pct": round(self.drop_rate_pct, 2),
             "bandwidth_mbps": round(self.bandwidth_mbps, 2),
+            "reconnects": self.reconnects,
             "width": self.width,
             "height": self.height,
             "codec": self.codec,

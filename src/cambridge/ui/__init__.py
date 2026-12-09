@@ -1,5 +1,6 @@
-"""Lightweight FastAPI Web UI for live multi-camera preview and recording control."""
+"""Web UI and Textual TUI packages for CamBridge."""
 
 from cambridge.ui.server import create_app
+from cambridge.ui.tui import CamBridgeTUI
 
-__all__ = ["create_app"]
+__all__ = ["CamBridgeTUI", "create_app"]

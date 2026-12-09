@@ -26,6 +26,7 @@ from typing import Any
 from mcap.reader import make_reader
 from mcap.writer import CompressionType, Writer
 
+from cambridge.calibration import CameraCalibration, load_calibration_yaml
 from cambridge.clock import read_chrony_tracking
 from cambridge.config import CamBridgeConfig
 from cambridge.protocol import CapturedFrame, decode_frame_packet
@@ -100,16 +101,19 @@ class RclpyROS2Runtime(ROS2Runtime):
         monitored_topics: list[str] | None = None,
         qos_best_effort: bool = True,
         domain_id: int | None = None,
+        calibrations: dict[str, tuple[str, CameraCalibration]] | None = None,
     ) -> None:
         self._node_name = node_name
         self._monitored_topics = list(monitored_topics or [])
         self._qos_best_effort = qos_best_effort
         self._domain_id = domain_id
+        self._calibrations: dict[str, tuple[str, CameraCalibration]] = dict(calibrations or {})
 
         self._node: Any = None
         self._executor: Any = None
         self._spin_thread: threading.Thread | None = None
         self._pubs: dict[str, Any] = {}
+        self._cam_info_pubs: dict[str, Any] = {}
         self._generic_subs: dict[str, Any] = {}
         self._topic_types: dict[str, str] = {}
         self._topic_times: dict[str, deque[int]] = {
@@ -228,12 +232,45 @@ class RclpyROS2Runtime(ROS2Runtime):
             self._pubs[frame.topic] = pub
 
         sec, nanosec = divmod(frame.wall_ns, 1_000_000_000)
+        stamp = Time(sec=int(sec), nanosec=int(nanosec))
         msg = CompressedImage()
-        msg.header.stamp = Time(sec=int(sec), nanosec=int(nanosec))
+        msg.header.stamp = stamp
         msg.header.frame_id = frame.frame_id
         msg.format = frame.codec
         msg.data = frame.data
         pub.publish(msg)
+
+        calib_entry = self._calibrations.get(frame.camera_id)
+        if calib_entry is not None:
+            from sensor_msgs.msg import CameraInfo
+
+            info_topic, calib = calib_entry
+            info_pub = self._cam_info_pubs.get(info_topic)
+            if info_pub is None:
+                qos = QoSProfile(
+                    reliability=(
+                        ReliabilityPolicy.BEST_EFFORT
+                        if self._qos_best_effort
+                        else ReliabilityPolicy.RELIABLE
+                    ),
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=5,
+                )
+                info_pub = self._node.create_publisher(CameraInfo, info_topic, qos)
+                self._cam_info_pubs[info_topic] = info_pub
+            info_msg = CameraInfo()
+            info_msg.header.stamp = stamp
+            info_msg.header.frame_id = frame.frame_id
+            info_msg.width = calib.width
+            info_msg.height = calib.height
+            info_msg.distortion_model = calib.distortion_model
+            info_msg.d = calib.d
+            info_msg.k = calib.k
+            info_msg.r = calib.r
+            info_msg.p = calib.p
+            info_msg.binning_x = calib.binning_x
+            info_msg.binning_y = calib.binning_y
+            info_pub.publish(info_msg)
 
     def get_topic_statuses(self) -> list[ROS2TopicStatus]:
         now_ns = time.monotonic_ns()
@@ -507,11 +544,26 @@ class ROS2BridgeAgent:
         if not self._connect:
             self._connect = ["tcp/127.0.0.1:7447"]
 
+        calibrations: dict[str, tuple[str, CameraCalibration]] = {}
+        for cam_cfg in config.enabled_cameras():
+            if cam_cfg.calibration_file:
+                try:
+                    calib = load_calibration_yaml(cam_cfg.calibration_file)
+                    info_topic = cam_cfg.camera_info_topic or f"/cam/{cam_cfg.id}/camera_info"
+                    calibrations[cam_cfg.id] = (info_topic, calib)
+                except Exception:
+                    logger.exception(
+                        "Failed loading calibration '%s' for %s",
+                        cam_cfg.calibration_file,
+                        cam_cfg.id,
+                    )
+
         self.runtime: ROS2Runtime = runtime or RclpyROS2Runtime(
             node_name=f"cambridge_{self.bridge_id}",
             monitored_topics=config.ros2.topics,
             qos_best_effort=config.ros2.qos_best_effort,
             domain_id=config.ros2.domain_id,
+            calibrations=calibrations,
         )
         self.bus = ZenohBus(
             mode="client",
