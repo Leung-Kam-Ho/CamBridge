@@ -118,6 +118,9 @@ class _v4l2_format_union(ctypes.Union):
     _fields_ = [
         ("pix", _v4l2_pix_format),
         ("raw_data", ctypes.c_uint8 * 200),
+        # `struct v4l2_window` in Linux's v4l2_format union holds pointers,
+        # forcing 8-byte alignment (4 bytes padding after `type`, total size 208 on 64-bit).
+        ("align_ptr", ctypes.c_void_p),
     ]
 
 
