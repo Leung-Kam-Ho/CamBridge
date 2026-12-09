@@ -142,10 +142,12 @@ class CamBridgeTUI(App[None]):
         )
 
         if self._is_recording:
+            segs = int(rec.get("segments_saved", 0))
+            seg_txt = f" | {segs} segs saved" if segs > 0 else ""
             rec_txt = (
                 f"[bold red]● REC[/bold red] {rec.get('session_id') or ''} "
                 f"({float(rec.get('elapsed_s', 0.0)):.1f}s | "
-                f"{rec.get('frames_written', 0)} frames)"
+                f"{rec.get('frames_written', 0)} frames{seg_txt})"
             )
         else:
             rec_txt = "[green]IDLE[/green] — press [bold]r[/bold] to start synchronized recording"

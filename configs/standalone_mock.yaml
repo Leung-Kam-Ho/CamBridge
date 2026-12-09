@@ -6,6 +6,7 @@ recording:
   write_mcap: true
   write_mp4: false
   mcap_compression: none
+  segment_duration_s: 60
 
 ui:
   host: 127.0.0.1

@@ -237,13 +237,23 @@ def test_distributed_web_ui_with_orchestrator(tmp_path: Path) -> None:
             assert snap_resp.content[:2] == b"\xff\xd8"
 
             # Trigger synchronized recording from REST API
-            start_r = client.post("/api/recording/start", json={"session_id": "ui_2pc"})
+            start_r = client.post(
+                "/api/recording/start",
+                json={"session_id": "ui_2pc", "segment_duration_s": 0.25},
+            )
             assert start_r.status_code == 200
-            time.sleep(0.45)
+            time.sleep(0.65)
             stop_r = client.post("/api/recording/stop")
             assert stop_r.status_code == 200
-            merged_path = stop_r.json()["summary"]["mcap_path"]
+            summary = stop_r.json()["summary"]
+            merged_path = summary["mcap_path"]
             assert merged_path and Path(merged_path).exists()
+            # Verify each machine rolled >= 2 segments and merged seamlessly into all 6 topics
+            assert len(summary["machines"]["pc1"]["mcap_paths"]) >= 2
+            assert len(summary["machines"]["pc2"]["mcap_paths"]) >= 2
+            with Path(merged_path).open("rb") as f:
+                r = make_reader(f)
+                assert r.get_summary().statistics.message_count == summary["frames_written"]
     finally:
         remote_agent.stop()
         orchestrator.stop()

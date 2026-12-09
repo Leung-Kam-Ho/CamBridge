@@ -84,6 +84,7 @@ class ROS2Runtime(ABC):
         output_dir: Path,
         topics: list[str],
         start_barrier_ns: int | None = None,
+        segment_duration_s: float | None = None,
     ) -> None:
         """Begin recording specified ROS 2 topics to an MCAP file."""
 
@@ -322,6 +323,7 @@ class RclpyROS2Runtime(ROS2Runtime):
         output_dir: Path,
         topics: list[str],
         start_barrier_ns: int | None = None,
+        segment_duration_s: float | None = None,
     ) -> None:
         if self._bag_proc is not None:
             return
@@ -336,7 +338,10 @@ class RclpyROS2Runtime(ROS2Runtime):
 
         bag_dir = output_dir / session_id / f"{session_id}_ros2_bag"
         bag_dir.parent.mkdir(parents=True, exist_ok=True)
-        cmd = ["ros2", "bag", "record", "-s", "mcap", "-o", str(bag_dir), *topics]
+        cmd = ["ros2", "bag", "record", "-s", "mcap", "-o", str(bag_dir)]
+        if segment_duration_s is not None and segment_duration_s > 0:
+            cmd.extend(["--max-bag-duration", str(max(1, int(round(segment_duration_s))))])
+        cmd.extend(topics)
         logger.info("Launching ros2 bag record: %s", " ".join(cmd))
         self._bag_proc = subprocess.Popen(
             cmd,
@@ -367,16 +372,17 @@ class RclpyROS2Runtime(ROS2Runtime):
 
         duration_s = max(0.0, time.monotonic() - self._bag_started_mono)
         mcap_files = sorted(bag_dir.glob("*.mcap"))
-        mcap_path: str | None = str(mcap_files[0]) if mcap_files else None
+        mcap_paths = [str(p) for p in mcap_files]
+        mcap_path: str | None = mcap_paths[0] if mcap_paths else None
         msg_count = 0
-        if mcap_path is not None:
+        for p in mcap_files:
             try:
-                with Path(mcap_path).open("rb") as f:
+                with p.open("rb") as f:
                     summary = make_reader(f).get_summary()
                     if summary and summary.statistics:
-                        msg_count = int(summary.statistics.message_count)
+                        msg_count += int(summary.statistics.message_count)
             except Exception:
-                logger.exception("Could not read ros2 bag MCAP summary from %s", mcap_path)
+                logger.exception("Could not read ros2 bag MCAP summary from %s", p)
 
         return {
             "session_id": sid,
@@ -384,6 +390,7 @@ class RclpyROS2Runtime(ROS2Runtime):
             "frames_written": msg_count,
             "frames_dropped": 0,
             "mcap_path": mcap_path,
+            "mcap_paths": mcap_paths,
         }
 
     def stop(self) -> None:
@@ -458,6 +465,7 @@ class MockROS2Runtime(ROS2Runtime):
         output_dir: Path,
         topics: list[str],
         start_barrier_ns: int | None = None,
+        segment_duration_s: float | None = None,
     ) -> None:
         if self._rec_thread is not None:
             return
@@ -574,7 +582,7 @@ class ROS2BridgeAgent:
         self._hb_pub: Any = None
         self._bridged_topics: set[str] = set()
         self._bridged_frames = 0
-        self._session_mcaps: dict[str, Path] = {}
+        self._session_mcaps: dict[str, list[Path]] = {}
         self._recording_session_id: str | None = None
         self._recording_started_mono = 0.0
         self._chrony_cache: dict[str, object] = {"available": False}
@@ -723,6 +731,7 @@ class ROS2BridgeAgent:
                 output_dir=storage_dir,
                 topics=topics,
                 start_barrier_ns=req.get("start_barrier_ns"),
+                segment_duration_s=req.get("segment_duration_s"),
             )
             with self._lock:
                 self._recording_session_id = sid
@@ -733,30 +742,50 @@ class ROS2BridgeAgent:
             with self._lock:
                 self._recording_session_id = None
             summary = self.runtime.stop_bag_recording()
-            if summary and summary.get("mcap_path"):
-                self._session_mcaps[str(summary["session_id"])] = Path(str(summary["mcap_path"]))
+            if summary:
+                raw_paths = summary.get("mcap_paths") or (
+                    [summary["mcap_path"]] if summary.get("mcap_path") else []
+                )
+                paths = [Path(str(p)) for p in raw_paths]
+                if paths:
+                    self._session_mcaps[str(summary["session_id"])] = paths
             return {"ok": True, "machine_id": self.bridge_id, "summary": summary}
 
         if action == "fetch_mcap_info":
             sid = str(req.get("session_id", ""))
-            mcap_path = self._session_mcaps.get(sid)
-            if mcap_path is None or not mcap_path.exists():
+            mcap_paths = [p for p in self._session_mcaps.get(sid, []) if p.exists()]
+            if not mcap_paths:
                 return {"ok": False, "error": f"No ROS 2 MCAP recorded for session '{sid}'"}
+            files_meta = [
+                {
+                    "index": idx,
+                    "filename": p.name,
+                    "path": str(p),
+                    "size": p.stat().st_size,
+                }
+                for idx, p in enumerate(mcap_paths)
+            ]
+            first = files_meta[0]
             return {
                 "ok": True,
                 "machine_id": self.bridge_id,
                 "session_id": sid,
-                "filename": mcap_path.name,
-                "path": str(mcap_path),
-                "size": mcap_path.stat().st_size,
+                "filename": first["filename"],
+                "path": first["path"],
+                "size": first["size"],
+                "files": files_meta,
             }
 
         if action == "fetch_mcap_chunk":
             sid = str(req.get("session_id", ""))
+            file_index = int(req.get("file_index", 0))
             offset = int(req.get("offset", 0))
             length = min(int(req.get("length", 524_288)), 4 * 1024 * 1024)
-            mcap_path = self._session_mcaps.get(sid)
-            if mcap_path is None or not mcap_path.exists():
+            mcap_paths = self._session_mcaps.get(sid, [])
+            if file_index < 0 or file_index >= len(mcap_paths):
+                return b""
+            mcap_path = mcap_paths[file_index]
+            if not mcap_path.exists():
                 return b""
             with mcap_path.open("rb") as f:
                 f.seek(offset)

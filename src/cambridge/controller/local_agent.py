@@ -313,6 +313,7 @@ class LocalAgent:
         write_mcap: bool | None = None,
         write_mp4: bool | None = None,
         start_barrier_ns: int | None = None,
+        segment_duration_s: float | None = None,
     ) -> str:
         """Begin synchronized recording across all cameras on this machine."""
         with self._lock:
@@ -320,12 +321,20 @@ class LocalAgent:
                 return self._recorder.session_id
 
             sid = session_id or make_session_id(self.config.session_prefix)
+            if segment_duration_s is None:
+                seg_dur = self.config.recording.segment_duration_s
+            elif segment_duration_s <= 0:
+                seg_dur = None
+            else:
+                seg_dur = segment_duration_s
+
             rec_cfg = RecordingConfig(
                 mode=self.config.recording.mode,
                 output_dir=self.machine.storage_dir or self.config.recording.output_dir,
                 write_mcap=(self.config.recording.write_mcap if write_mcap is None else write_mcap),
                 write_mp4=self.config.recording.write_mp4 if write_mp4 is None else write_mp4,
                 mcap_compression=self.config.recording.mcap_compression,
+                segment_duration_s=seg_dur,
             )
             fps_map = {cid: r.config.fps for cid, r in self._runners.items()}
             self._recorder = SessionRecorder(
@@ -377,6 +386,12 @@ class LocalAgent:
                 "elapsed_s": round(recorder.elapsed_s, 2) if recorder else 0.0,
                 "frames_written": recorder.frames_written if recorder else 0,
                 "frames_dropped": recorder.frames_dropped if recorder else 0,
+                "segments_saved": recorder.segments_saved if recorder else 0,
+                "segment_duration_s": (
+                    recorder.recording_config.segment_duration_s
+                    if recorder
+                    else self.config.recording.segment_duration_s
+                ),
                 "output_dir": self.machine.storage_dir or self.config.recording.output_dir,
                 "write_mcap": self.config.recording.write_mcap,
                 "write_mp4": self.config.recording.write_mp4,

@@ -64,13 +64,17 @@ class Mp4CameraWriter:
     """Writes per-camera zero-reencode MP4 files plus a unified timestamps.jsonl sidecar."""
 
     def __init__(
-        self, session_dir: str | Path, target_fps_map: dict[str, float] | None = None
+        self,
+        session_dir: str | Path,
+        target_fps_map: dict[str, float] | None = None,
+        segment_suffix: str = "",
     ) -> None:
         self.session_dir = Path(session_dir)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self._fps_map = target_fps_map or {}
+        self._segment_suffix = segment_suffix
         self._sinks: dict[str, _SingleCameraVideoSink] = {}
-        self._ts_path = self.session_dir / "timestamps.jsonl"
+        self._ts_path = self.session_dir / f"timestamps{segment_suffix}.jsonl"
         self._ts_file: TextIO = self._ts_path.open("w", encoding="utf-8")
         self._lock = threading.Lock()
         self._closed = False
@@ -90,7 +94,7 @@ class Mp4CameraWriter:
                 return
             sink = self._sinks.get(frame.camera_id)
             if sink is None:
-                out_file = self.session_dir / f"{frame.camera_id}.mp4"
+                out_file = self.session_dir / f"{frame.camera_id}{self._segment_suffix}.mp4"
                 fps = self._fps_map.get(frame.camera_id, 30.0)
                 sink = _SingleCameraVideoSink(
                     path=out_file,

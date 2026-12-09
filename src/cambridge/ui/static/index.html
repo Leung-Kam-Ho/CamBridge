@@ -65,15 +65,15 @@
       color: var(--muted);
       cursor: pointer;
     }
-    input[type="text"] {
+    input[type="text"], select {
       background: var(--panel-2);
       border: 1px solid var(--border);
       color: var(--text);
       border-radius: 6px;
       padding: 6px 10px;
       font-size: 0.85rem;
-      width: 170px;
     }
+    input[type="text"] { width: 170px; }
     button.rec-btn {
       border: none;
       border-radius: 8px;
@@ -219,6 +219,13 @@
 
     <div class="controls">
       <input type="text" id="session-input" placeholder="Optional session name" />
+      <select id="seg-select" title="Crash-safe rolling auto-save interval">
+        <option value="0">Auto-save: Off</option>
+        <option value="30">Auto-save: 30s</option>
+        <option value="60">Auto-save: 1m</option>
+        <option value="300">Auto-save: 5m</option>
+        <option value="600">Auto-save: 10m</option>
+      </select>
       <label class="toggle"><input type="checkbox" id="chk-mcap" checked /> MCAP</label>
       <label class="toggle"><input type="checkbox" id="chk-mp4" /> MP4 + JSONL</label>
       <button id="rec-btn" class="rec-btn" onclick="toggleRecording()">● Start Recording [R]</button>
@@ -386,6 +393,18 @@
       if (!initializedCheckboxes) {
         document.getElementById("chk-mcap").checked = Boolean(data.recording.write_mcap);
         document.getElementById("chk-mp4").checked = Boolean(data.recording.write_mp4);
+        const segDur = Number(data.recording.segment_duration_s || 0);
+        const segSel = document.getElementById("seg-select");
+        if (segSel && segDur > 0) {
+          const matching = Array.from(segSel.options).find(o => Number(o.value) === segDur);
+          if (!matching) {
+            const opt = document.createElement("option");
+            opt.value = String(segDur);
+            opt.textContent = `Auto-save: ${segDur}s`;
+            segSel.appendChild(opt);
+          }
+          segSel.value = String(segDur);
+        }
         initializedCheckboxes = true;
       }
 
@@ -398,7 +417,9 @@
         recBtn.textContent = "■ Stop Recording [R]";
         recBtn.classList.add("active");
         recDot.className = "dot rec";
-        recStatus.textContent = `REC ${data.recording.elapsed_s.toFixed(1)}s • ${data.recording.frames_written} frames`;
+        const segs = Number(data.recording.segments_saved || 0);
+        const segTxt = segs > 0 ? ` • ${segs} saved` : "";
+        recStatus.textContent = `REC ${data.recording.elapsed_s.toFixed(1)}s • ${data.recording.frames_written} frames${segTxt}`;
       } else {
         recBtn.textContent = "● Start Recording [R]";
         recBtn.classList.remove("active");
@@ -455,6 +476,7 @@
         await fetch("/api/recording/stop", { method: "POST" });
       } else {
         const sid = document.getElementById("session-input").value.trim() || null;
+        const segVal = Number(document.getElementById("seg-select").value || 0);
         await fetch("/api/recording/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -462,6 +484,7 @@
             session_id: sid,
             write_mcap: document.getElementById("chk-mcap").checked,
             write_mp4: document.getElementById("chk-mp4").checked,
+            segment_duration_s: segVal,
           }),
         });
       }

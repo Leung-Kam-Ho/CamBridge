@@ -62,7 +62,7 @@ class DistributedAgent:
         self._preview_pubs: dict[str, Any] = {}
         self._frame_pubs: dict[str, Any] = {}
         self._pub_lock = threading.Lock()
-        self._session_mcaps: dict[str, Path] = {}
+        self._session_mcaps: dict[str, list[Path]] = {}
 
         self._chrony_cache: dict[str, object] = {"available": False}
         self._last_chrony_check = 0.0
@@ -205,6 +205,7 @@ class DistributedAgent:
                 write_mcap=req.get("write_mcap"),
                 write_mp4=req.get("write_mp4"),
                 start_barrier_ns=req.get("start_barrier_ns"),
+                segment_duration_s=req.get("segment_duration_s"),
             )
             return {"ok": True, "machine_id": self.machine_id, "session_id": sid}
 
@@ -212,8 +213,11 @@ class DistributedAgent:
             summary = self.local_agent.stop_recording()
             if summary is None:
                 return {"ok": True, "machine_id": self.machine_id, "summary": None}
-            if summary.mcap_path:
-                self._session_mcaps[summary.session_id] = Path(summary.mcap_path)
+            paths = [Path(p) for p in summary.mcap_paths]
+            if not paths and summary.mcap_path:
+                paths = [Path(summary.mcap_path)]
+            if paths:
+                self._session_mcaps[summary.session_id] = paths
             return {
                 "ok": True,
                 "machine_id": self.machine_id,
@@ -222,24 +226,39 @@ class DistributedAgent:
 
         if action == "fetch_mcap_info":
             sid = str(req.get("session_id", ""))
-            mcap_path = self._session_mcaps.get(sid)
-            if mcap_path is None or not mcap_path.exists():
+            mcap_paths = [p for p in self._session_mcaps.get(sid, []) if p.exists()]
+            if not mcap_paths:
                 return {"ok": False, "error": f"No MCAP file recorded for session '{sid}'"}
+            files_meta = [
+                {
+                    "index": idx,
+                    "filename": p.name,
+                    "path": str(p),
+                    "size": p.stat().st_size,
+                }
+                for idx, p in enumerate(mcap_paths)
+            ]
+            first = files_meta[0]
             return {
                 "ok": True,
                 "machine_id": self.machine_id,
                 "session_id": sid,
-                "filename": mcap_path.name,
-                "path": str(mcap_path),
-                "size": mcap_path.stat().st_size,
+                "filename": first["filename"],
+                "path": first["path"],
+                "size": first["size"],
+                "files": files_meta,
             }
 
         if action == "fetch_mcap_chunk":
             sid = str(req.get("session_id", ""))
+            file_index = int(req.get("file_index", 0))
             offset = int(req.get("offset", 0))
             length = min(int(req.get("length", 524_288)), 4 * 1024 * 1024)
-            mcap_path = self._session_mcaps.get(sid)
-            if mcap_path is None or not mcap_path.exists():
+            mcap_paths = self._session_mcaps.get(sid, [])
+            if file_index < 0 or file_index >= len(mcap_paths):
+                return b""
+            mcap_path = mcap_paths[file_index]
+            if not mcap_path.exists():
                 return b""
             with mcap_path.open("rb") as f:
                 f.seek(offset)

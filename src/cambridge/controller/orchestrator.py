@@ -260,6 +260,7 @@ class MultiHostOrchestrator:
         session_id: str | None = None,
         write_mcap: bool | None = None,
         write_mp4: bool | None = None,
+        segment_duration_s: float | None = None,
     ) -> str:
         """Synchronized 2-phase Prepare -> Start(barrier) across all online machines."""
         with self._lock:
@@ -297,12 +298,18 @@ class MultiHostOrchestrator:
 
         # Phase B: Broadcast Start with shared future wall-clock barrier
         barrier_ns = time.time_ns() + self.config.transport.start_barrier_ms * 1_000_000
+        eff_seg = (
+            self.config.recording.segment_duration_s
+            if segment_duration_s is None
+            else (None if segment_duration_s <= 0 else segment_duration_s)
+        )
         start_req: dict[str, Any] = {
             "action": "start",
             "session_id": sid,
             "start_barrier_ns": barrier_ns,
             "write_mcap": write_mcap,
             "write_mp4": write_mp4,
+            "segment_duration_s": eff_seg,
         }
         with ThreadPoolExecutor(max_workers=len(participants)) as pool:
             start_futures = {
@@ -333,8 +340,8 @@ class MultiHostOrchestrator:
         )
         return sid
 
-    def _pull_agent_mcap(self, machine_id: str, session_id: str, dest_dir: Path) -> Path | None:
-        """Fetch a remote agent's recorded MCAP over Zenoh RPC (or reuse local path)."""
+    def _pull_agent_mcaps(self, machine_id: str, session_id: str, dest_dir: Path) -> list[Path]:
+        """Fetch all recorded MCAP segment(s) from an agent over Zenoh RPC (or reuse local)."""
         info = self.bus.call_rpc(
             self.bus.topics.agent_cmd(machine_id),
             {"action": "fetch_mcap_info", "session_id": session_id},
@@ -342,33 +349,52 @@ class MultiHostOrchestrator:
         )
         if not info.get("ok"):
             logger.warning("Agent '%s' has no MCAP for %s: %s", machine_id, session_id, info)
-            return None
+            return []
 
-        reported_path = Path(str(info["path"]))
-        if reported_path.exists() and reported_path.stat().st_size == int(info["size"]):
-            return reported_path
+        files_meta = info.get("files") or [
+            {
+                "index": 0,
+                "filename": info["filename"],
+                "path": info["path"],
+                "size": info["size"],
+            }
+        ]
+        results: list[Path] = []
+        for entry in files_meta:
+            file_idx = int(entry.get("index", 0))
+            reported_path = Path(str(entry["path"]))
+            total_size = int(entry["size"])
+            if reported_path.exists() and reported_path.stat().st_size == total_size:
+                results.append(reported_path)
+                continue
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        local_dest = dest_dir / f"{session_id}_{machine_id}.mcap"
-        total_size = int(info["size"])
-        offset = 0
-        with local_dest.open("wb") as out_f:
-            while offset < total_size:
-                chunk = self.bus.call_rpc_bytes(
-                    self.bus.topics.agent_cmd(machine_id),
-                    {
-                        "action": "fetch_mcap_chunk",
-                        "session_id": session_id,
-                        "offset": offset,
-                        "length": _FETCH_CHUNK_BYTES,
-                    },
-                    timeout=15.0,
-                )
-                if not chunk:
-                    break
-                out_f.write(chunk)
-                offset += len(chunk)
-        return local_dest
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            local_dest = dest_dir / f"{machine_id}_{entry['filename']}"
+            offset = 0
+            with local_dest.open("wb") as out_f:
+                while offset < total_size:
+                    chunk = self.bus.call_rpc_bytes(
+                        self.bus.topics.agent_cmd(machine_id),
+                        {
+                            "action": "fetch_mcap_chunk",
+                            "session_id": session_id,
+                            "file_index": file_idx,
+                            "offset": offset,
+                            "length": _FETCH_CHUNK_BYTES,
+                        },
+                        timeout=15.0,
+                    )
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    offset += len(chunk)
+            results.append(local_dest)
+        return results
+
+    def _pull_agent_mcap(self, machine_id: str, session_id: str, dest_dir: Path) -> Path | None:
+        """Backwards-compatible helper returning the first MCAP pulled from an agent."""
+        paths = self._pull_agent_mcaps(machine_id, session_id, dest_dir)
+        return paths[0] if paths else None
 
     def stop_recording(self, auto_merge: bool | None = None) -> dict[str, object] | None:
         """Stop recording across all participating machines and optionally merge MCAPs."""
@@ -419,14 +445,13 @@ class MultiHostOrchestrator:
             for mid in participants:
                 if mid not in per_machine:
                     continue
-                if not per_machine[mid].get("mcap_path"):
+                if not per_machine[mid].get("mcap_path") and not per_machine[mid].get("mcap_paths"):
                     continue
-                p = self._pull_agent_mcap(mid, sid, chunks_dir)
-                if p is not None and p.exists():
-                    fetched_paths.append(p)
-                    if self.config.transport.apply_clock_offset_on_merge:
-                        # Subtract measured (remote - local) offset to align onto controller clock
-                        merge_offsets[str(p)] = -offsets_ns.get(mid, 0)
+                for p in self._pull_agent_mcaps(mid, sid, chunks_dir):
+                    if p.exists():
+                        fetched_paths.append(p)
+                        if self.config.transport.apply_clock_offset_on_merge:
+                            merge_offsets[str(p)] = -offsets_ns.get(mid, 0)
 
             if fetched_paths:
                 merged_out = session_dir / f"{sid}_merged.mcap"
@@ -463,6 +488,7 @@ class MultiHostOrchestrator:
             worst_clock_status = "ok"
             total_rec_frames = 0
             total_rec_dropped = 0
+            max_segments_saved = 0
 
             for mid, rec in sorted(self._machines.items()):
                 online = (
@@ -485,6 +511,9 @@ class MultiHostOrchestrator:
                 if online and isinstance(rec.recording, dict) and rec.recording.get("active"):
                     total_rec_frames += int(rec.recording.get("frames_written", 0))
                     total_rec_dropped += int(rec.recording.get("frames_dropped", 0))
+                    max_segments_saved = max(
+                        max_segments_saved, int(rec.recording.get("segments_saved", 0))
+                    )
 
                 machines_out.append(
                     {
@@ -552,6 +581,8 @@ class MultiHostOrchestrator:
                     "elapsed_s": elapsed_s,
                     "frames_written": total_rec_frames,
                     "frames_dropped": total_rec_dropped,
+                    "segments_saved": max_segments_saved,
+                    "segment_duration_s": self.config.recording.segment_duration_s,
                     "output_dir": self.config.recording.output_dir,
                     "write_mcap": self.config.recording.write_mcap,
                     "write_mp4": self.config.recording.write_mp4,

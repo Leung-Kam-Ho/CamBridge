@@ -49,6 +49,7 @@ def _resolve_config(
     mock: int | None,
     output_dir: Path | None = None,
     write_mp4: bool | None = None,
+    segment_duration: float | None = None,
 ) -> CamBridgeConfig:
     if config is not None:
         cfg = load_config(config)
@@ -62,6 +63,8 @@ def _resolve_config(
             m.storage_dir = str(output_dir)
     if write_mp4 is not None:
         cfg.recording.write_mp4 = write_mp4
+    if segment_duration is not None:
+        cfg.recording.segment_duration_s = segment_duration if segment_duration > 0 else None
     return cfg
 
 
@@ -158,11 +161,23 @@ def run(
     write_mp4: bool | None = typer.Option(
         None, "--write-mp4/--no-write-mp4", help="Also write standalone MP4 + timestamps.jsonl."
     ),
+    segment_duration: float | None = typer.Option(
+        None,
+        "--segment-duration",
+        "-s",
+        help="Auto-save rolling segment interval in seconds (e.g. 60 or 300) for crash safety.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Start cameras and launch the CamBridge Web UI dashboard."""
     _setup_logging(verbose)
-    cfg = _resolve_config(config=config, mock=mock, output_dir=output_dir, write_mp4=write_mp4)
+    cfg = _resolve_config(
+        config=config,
+        mock=mock,
+        output_dir=output_dir,
+        write_mp4=write_mp4,
+        segment_duration=segment_duration,
+    )
     bind_host = host or cfg.ui.host
     bind_port = port or cfg.ui.port
 
@@ -193,11 +208,23 @@ def record(
     write_mp4: bool | None = typer.Option(
         None, "--write-mp4/--no-write-mp4", help="Also write standalone MP4 + timestamps.jsonl."
     ),
+    segment_duration: float | None = typer.Option(
+        None,
+        "--segment-duration",
+        "-s",
+        help="Auto-save rolling segment interval in seconds (e.g. 60 or 300) for crash safety.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Record synchronized multi-camera streams headlessly from the CLI."""
     _setup_logging(verbose)
-    cfg = _resolve_config(config=config, mock=mock, output_dir=output_dir, write_mp4=write_mp4)
+    cfg = _resolve_config(
+        config=config,
+        mock=mock,
+        output_dir=output_dir,
+        write_mp4=write_mp4,
+        segment_duration=segment_duration,
+    )
     agent = LocalAgent(cfg, machine_id=machine)
 
     stop_requested = False
@@ -365,6 +392,12 @@ def ctl(
     output_dir: Path | None = typer.Option(
         None, "--output-dir", help="Override merged recording output directory."
     ),
+    segment_duration: float | None = typer.Option(
+        None,
+        "--segment-duration",
+        "-s",
+        help="Auto-save rolling segment interval in seconds (e.g. 60 or 300) across all hosts.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     """Run the multi-PC Zenoh controller + Web UI dashboard."""
@@ -372,6 +405,8 @@ def ctl(
     cfg = load_config(config)
     if output_dir is not None:
         cfg.recording.output_dir = str(output_dir)
+    if segment_duration is not None:
+        cfg.recording.segment_duration_s = segment_duration if segment_duration > 0 else None
 
     orchestrator = MultiHostOrchestrator(
         config=cfg,

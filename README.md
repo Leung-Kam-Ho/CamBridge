@@ -92,6 +92,7 @@ machines:
    ```
    Open `http://127.0.0.1:8090` and press **`R`** (or click **Start Recording**) to start/stop.
    Check **MP4 + JSONL** in the header (or pass `--write-mp4`) if you also want per-camera `.mp4` + `timestamps.jsonl` alongside `.mcap`.
+   Select an **Auto-save** interval (`30s`, `1m`, `5m`, `10m`) in the Web UI—or pass `--segment-duration 60` (or set `recording.segment_duration_s: 60` in YAML)—to periodically flush & finalize completed `.mcap` segments (`_seg0000.mcap`, `_seg0001.mcap`, ...) on disk for crash safety. When stopped normally in multi-PC mode, all segments across all machines (including ROS 2 bags) are still merged automatically into one unified `.mcap`.
 
 2. **Or record headlessly from the CLI:**
    ```bash

@@ -31,6 +31,7 @@ class StartRecordingRequest(BaseModel):
     session_id: str | None = None
     write_mcap: bool | None = None
     write_mp4: bool | None = None
+    segment_duration_s: float | None = None
 
 
 def create_app(
@@ -116,6 +117,7 @@ def create_app(
                 session_id=body.session_id,
                 write_mcap=body.write_mcap,
                 write_mp4=body.write_mp4,
+                segment_duration_s=body.segment_duration_s,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

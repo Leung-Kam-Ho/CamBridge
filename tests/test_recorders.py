@@ -179,3 +179,55 @@ def test_merge_mcap_files_with_clock_offset(tmp_path: Path) -> None:
         times = [msg.log_time for _s, _c, msg in reader.iter_messages()]
     assert times == sorted(times)
     assert len(times) == 10
+
+
+def test_rolling_autosave_segments_readable_mid_recording(tmp_path: Path) -> None:
+    cfg = default_mock_config(num_cameras=2)
+    cfg.recording = RecordingConfig(
+        mode="standalone",
+        output_dir=str(tmp_path),
+        write_mcap=True,
+        write_mp4=False,
+        segment_duration_s=0.25,
+    )
+    cfg.machines[0].storage_dir = str(tmp_path)
+
+    agent = LocalAgent(cfg)
+    agent.start()
+    try:
+        time.sleep(0.15)
+        agent.start_recording(session_id="autosave_test")
+
+        # Wait for at least 1 segment to auto-save while recording is still active
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            snap = agent.get_snapshot()
+            if int(snap["recording"]["segments_saved"]) >= 1:
+                break
+            time.sleep(0.05)
+
+        assert int(agent.get_snapshot()["recording"]["segments_saved"]) >= 1
+
+        # Verify seg0000 is ALREADY finalized and readable mid-recording (crash-safe!)
+        seg0 = tmp_path / "autosave_test" / "autosave_test_local_seg0000.mcap"
+        assert seg0.exists()
+        with seg0.open("rb") as f:
+            r0 = make_reader(f)
+            assert r0.get_summary() is not None
+            assert r0.get_summary().statistics.message_count > 0
+
+        time.sleep(0.35)
+        summary = agent.stop_recording()
+    finally:
+        agent.stop()
+
+    assert summary is not None
+    assert len(summary.mcap_paths) >= 2
+    assert summary.segments_saved == len(summary.mcap_paths)
+
+    total_in_segments = 0
+    for p_str in summary.mcap_paths:
+        with Path(p_str).open("rb") as f:
+            r = make_reader(f)
+            total_in_segments += int(r.get_summary().statistics.message_count)
+    assert total_in_segments == summary.frames_written
