@@ -108,14 +108,45 @@ def devices(
 
 @app.command("init-config")
 def init_config(
-    output: Path = typer.Option(Path("cambridge.yaml"), "--output", "-o", help="Output YAML path."),
+    output: Path = typer.Option(
+        Path("configs/cambridge.yaml"), "--output", "-o", help="Output YAML path."
+    ),
     mock: int | None = typer.Option(None, "--mock", help="Generate config with N mock cameras."),
     machine_id: str = typer.Option("local", "--machine-id", help="Machine identifier."),
+    width: int = typer.Option(1920, "--width", help="Default camera width in px."),
+    height: int = typer.Option(1080, "--height", help="Default camera height in px."),
+    fps: float = typer.Option(30.0, "--fps", help="Default camera FPS."),
+    segment_duration: float = typer.Option(
+        60.0,
+        "--segment-duration",
+        "-s",
+        help="Auto-save rolling segment interval in seconds (0 to disable).",
+    ),
+    port: int = typer.Option(8090, "--port", "-p", help="Default Web UI port."),
+    ros2: bool = typer.Option(
+        False,
+        "--ros2",
+        help="Enable ROS 2 Docker bridge + distributed mode + full-rate camera streaming.",
+    ),
+    ros2_topic: list[str] | None = typer.Option(
+        None,
+        "--ros2-topic",
+        help="ROS 2 topic(s) to monitor and record (repeatable; implies --ros2).",
+    ),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="Recording mode: standalone, distributed, or centralized.",
+    ),
 ) -> None:
     """Generate a starter YAML config from discovered cameras (or mock cameras)."""
     if mock is not None:
         cfg = default_mock_config(num_cameras=mock)
         cfg.machines[0].id = machine_id
+        for cam in cfg.machines[0].cameras:
+            cam.width = width
+            cam.height = height
+            cam.fps = fps
     else:
         found = discover_all_devices(include_mock=False)
         if not found:
@@ -125,6 +156,10 @@ def init_config(
             )
             cfg = default_mock_config(num_cameras=3)
             cfg.machines[0].id = machine_id
+            for cam in cfg.machines[0].cameras:
+                cam.width = width
+                cam.height = height
+                cam.fps = fps
         else:
             cameras = [
                 CameraConfig(
@@ -132,9 +167,9 @@ def init_config(
                     name=dev.name,
                     backend=dev.backend,  # type: ignore[arg-type]
                     device_id=dev.device_id,
-                    width=1920,
-                    height=1080,
-                    fps=30.0,
+                    width=width,
+                    height=height,
+                    fps=fps,
                     pixel_format="mjpeg",
                 )
                 for idx, dev in enumerate(found)
@@ -142,8 +177,39 @@ def init_config(
             cfg = CamBridgeConfig(
                 machines=[MachineConfig(id=machine_id, cameras=cameras)],
             )
+
+    enable_ros2 = ros2 or bool(ros2_topic)
+    if enable_ros2:
+        cfg.ros2.enabled = True
+        cfg.ros2.topics = list(ros2_topic) if ros2_topic else ["/joint_states", "/imu/data", "/tf"]
+        cfg.transport.publish_full_stream = True
+        cfg.recording.mode = (mode or "distributed")  # type: ignore[assignment]
+    elif mode is not None:
+        cfg.recording.mode = mode  # type: ignore[assignment]
+
+    cfg.recording.segment_duration_s = segment_duration if segment_duration > 0 else None
+    cfg.ui.port = port
     save_config(cfg, output)
-    console.print(f"[green]Wrote configuration to[/green] {output}")
+    console.print(
+        f"[green]Wrote configuration to[/green] {output} "
+        f"({len(cfg.machines[0].cameras)} cameras @ {width}x{height}@{fps:.0f}fps, "
+        f"mode={cfg.recording.mode}, segment_duration_s={cfg.recording.segment_duration_s}, "
+        f"ros2={cfg.ros2.enabled}, port={port})"
+    )
+    if enable_ros2:
+        container_cfg = (
+            f"/workspace/configs/{output.name}"
+            if output.parent.name == "configs"
+            else f"/workspace/configs/{output.name}"
+        )
+        console.print(
+            "\n[bold]Next steps (macOS host + ROS 2 Docker):[/bold]\n"
+            f"  1) Host  : uv run cambridge ctl --config {output} "
+            f"--with-local-agent {machine_id} --port {port}\n"
+            f"  2) Docker: CAMBRIDGE_CONFIG={container_cfg} "
+            "docker compose -f docker/docker-compose.yml "
+            "-f docker/docker-compose.macos.yml up --build"
+        )
 
 
 @app.command()

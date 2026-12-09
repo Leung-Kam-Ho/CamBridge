@@ -63,23 +63,23 @@ machines:
         name: Left Camera
         backend: mock
         device_id: mock://0
-        width: 640
-        height: 480
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg
       - id: cam_right
         name: Right Camera
         backend: mock
         device_id: mock://1
-        width: 640
-        height: 480
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg
       - id: cam_overhead
         name: Overhead Camera
         backend: mock
         device_id: mock://2
-        width: 640
-        height: 480
+        width: 1920
+        height: 1080
         fps: 30.0
         pixel_format: mjpeg

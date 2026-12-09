@@ -47,9 +47,18 @@ This prints a table with each camera's **Persistent Device ID**, backend, transp
 
 ### Step B — Generate a Starter Config Automatically
 ```bash
-uv run cambridge init-config -o cambridge.yaml
+# Standalone (auto-discovers real cameras, 1920x1080@30fps, 60s auto-save):
+uv run cambridge init-config -o configs/cambridge.yaml
+
+# With ROS 2 + Docker enabled (sets mode: distributed, publish_full_stream: true, ros2.enabled: true):
+uv run cambridge init-config -o configs/cambridge.yaml --machine-id mac_host --ros2 \
+  --ros2-topic /joint_states --ros2-topic /imu/data --ros2-topic /tf
 ```
-This writes a ready-to-edit YAML file pre-populated with your connected cameras.
+Then launch Docker pointing at your generated config (keep it inside `configs/` so Docker mounts it automatically):
+```bash
+CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
+  docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+```
 
 ### Step C — Configure Resolution, Format, and Optional Calibration
 Edit `cambridge.yaml` (or start from [configs/standalone_macos.yaml](configs/standalone_macos.yaml) / [configs/standalone_linux.yaml](configs/standalone_linux.yaml)):
