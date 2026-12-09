@@ -232,9 +232,13 @@ ros2 bag play recordings/<session_id>/<session_id>_merged.mcap -s mcap
 ### Visual Inspection (Foxglove Studio / Rerun)
 Drag any `.mcap` file directly into **Foxglove Studio** or **Rerun** on macOS or Linux—all camera topics (`/cam/*/compressed`), calibrations (`/cam/*/camera_info`), and ROS 2 topics play back synchronized out of the box.
 
-### Manual MCAP Merge
+### Manual MCAP Merge (Files or Folders, Sorted by Name)
 ```bash
-uv run cambridge merge merged.mcap pc1.mcap pc2.mcap ros2_topics.mcap
+# Pass a session folder directly to merge all .mcap segments sorted by filename:
+uv run cambridge merge recordings/<session_id>/combined.mcap recordings/<session_id>
+
+# Or combine specific files / multiple folders:
+uv run cambridge merge combined.mcap pc1_folder/ pc2_folder/ ros2_bag/
 ```
 
 ---

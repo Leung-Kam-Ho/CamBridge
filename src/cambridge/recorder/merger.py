@@ -19,6 +19,29 @@ _COMPRESSION_MAP = {
 }
 
 
+def expand_mcap_inputs(
+    inputs: list[str | Path],
+    exclude: str | Path | None = None,
+) -> list[Path]:
+    """Expand files and directories into a deduplicated, name-sorted list of .mcap paths."""
+    exclude_resolved = Path(exclude).resolve() if exclude is not None else None
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    for raw in inputs:
+        p = Path(raw)
+        candidates = sorted(p.rglob("*.mcap"), key=lambda x: str(x)) if p.is_dir() else [p]
+        for c in candidates:
+            resolved = c.resolve()
+            if exclude_resolved is not None and resolved == exclude_resolved:
+                continue
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(c)
+
+    return sorted(found, key=lambda x: x.name)
+
+
 def merge_mcap_files(
     input_paths: list[str | Path],
     output_path: str | Path,

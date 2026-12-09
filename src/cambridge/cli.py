@@ -25,7 +25,7 @@ from cambridge.config import (
 )
 from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
 from cambridge.exporter import export_mcap_to_mp4
-from cambridge.recorder import merge_mcap_files
+from cambridge.recorder import expand_mcap_inputs, merge_mcap_files
 from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
 from cambridge.ui import CamBridgeTUI, create_app
 
@@ -344,13 +344,19 @@ def record(
 @app.command()
 def merge(
     output: Path = typer.Argument(..., help="Destination merged .mcap path."),
-    inputs: list[Path] = typer.Argument(..., help="Input .mcap files to merge."),
+    inputs: list[Path] = typer.Argument(
+        ..., help="Input .mcap file(s) or folder(s) containing .mcap segments."
+    ),
     compression: str = typer.Option("none", "--compression", help="none, lz4, or zstd"),
 ) -> None:
-    """Merge multiple MCAP files into one timestamp-ordered ROS 2 MCAP."""
-    if not inputs:
-        raise typer.BadParameter("Provide at least one input MCAP file.")
-    summary = merge_mcap_files(inputs, output, compression=compression)
+    """Merge multiple MCAP files (or all .mcap files in folder(s), sorted by name)."""
+    resolved_inputs = expand_mcap_inputs(list(inputs), exclude=output)
+    if not resolved_inputs:
+        raise typer.BadParameter("No input .mcap files found in the given paths.")
+    console.print(f"Merging [bold]{len(resolved_inputs)}[/bold] MCAP file(s) sorted by name:")
+    for p in resolved_inputs:
+        console.print(f"  + {p}")
+    summary = merge_mcap_files(resolved_inputs, output, compression=compression)
     console.print(
         f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']}"
     )

@@ -18,6 +18,7 @@ from cambridge.recorder import (
     McapCameraWriter,
     decode_compressed_image_cdr,
     encode_compressed_image_cdr,
+    expand_mcap_inputs,
     merge_mcap_files,
 )
 
@@ -231,3 +232,11 @@ def test_rolling_autosave_segments_readable_mid_recording(tmp_path: Path) -> Non
             r = make_reader(f)
             total_in_segments += int(r.get_summary().statistics.message_count)
     assert total_in_segments == summary.frames_written
+
+    # Verify folder-based expansion sorts segments by name and excludes output file
+    combined = tmp_path / "autosave_test" / "combined.mcap"
+    discovered = expand_mcap_inputs([tmp_path / "autosave_test"], exclude=combined)
+    assert [p.name for p in discovered] == sorted(p.name for p in discovered)
+    assert len(discovered) == len(summary.mcap_paths)
+    merged_res = merge_mcap_files(discovered, combined)
+    assert merged_res["total_messages"] == summary.frames_written
