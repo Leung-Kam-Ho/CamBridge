@@ -173,6 +173,9 @@
       border-radius: 10px;
       padding: 14px 16px;
     }
+    .ros2-panel { display: none; }
+    .ros2-panel.visible { display: block; }
+    .ros2-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 10px; flex-wrap: wrap; }
     .sessions h2 { font-size: 0.92rem; margin-bottom: 10px; color: var(--muted); font-weight: 600; }
     table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
     th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
@@ -201,6 +204,30 @@
   <main>
     <section class="machines-bar" id="machines-bar"></section>
     <div class="cam-grid" id="cam-grid"></div>
+
+    <section class="sessions ros2-panel" id="ros2-panel">
+      <div class="ros2-header">
+        <h2 style="margin-bottom:0">ROS 2 Bridge & Topics</h2>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="pill" id="ros2-status-pill"><span class="dot warn" id="ros2-dot"></span><span id="ros2-status-text">Offline</span></span>
+          <span class="pill" id="ros2-bridged-pill">Bridged Cams: 0</span>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Topic</th>
+            <th>Message Type</th>
+            <th>Publishers</th>
+            <th>Rate (Hz)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="ros2-topics-body">
+          <tr><td colspan="5" style="color: var(--muted)">No ROS 2 topics configured.</td></tr>
+        </tbody>
+      </table>
+    </section>
 
     <section class="sessions">
       <h2>Recorded Sessions <span class="hint">(press R to start/stop)</span></h2>
@@ -275,17 +302,56 @@
           const onlineCls = m.online ? "ok" : "err";
           const clkCls = m.clock_status === "error" ? "err" : m.clock_status === "warn" ? "warn" : m.online ? "ok" : "";
           const offsetTxt = m.online ? `skew ${Number(m.clock_offset_ms || 0).toFixed(2)}ms · rtt ${Number(m.rtt_ms || 0).toFixed(2)}ms` : "offline";
+          const roleMeta = m.role === "ros2" ? "ROS 2 Bridge" : `${m.camera_count} cams`;
           return `
             <div class="machine-chip">
               <span class="dot ${onlineCls}"></span>
               <strong>${m.id}</strong>
-              <span class="meta">${m.os} · ${m.camera_count} cams</span>
+              <span class="meta">${m.os} · ${roleMeta}</span>
               <span class="pill"><span class="dot ${clkCls}"></span>${offsetTxt}</span>
             </div>
           `;
         }).join("");
       } else {
         machinesBar.classList.remove("visible");
+      }
+
+      const ros2Panel = document.getElementById("ros2-panel");
+      const ros2 = data.ros2 || {};
+      if (ros2.enabled || ros2.connected) {
+        ros2Panel.classList.add("visible");
+        const rDot = document.getElementById("ros2-dot");
+        const rText = document.getElementById("ros2-status-text");
+        rDot.className = "dot " + (ros2.connected ? "ok" : "warn");
+        rText.textContent = ros2.connected ? `Connected (${ros2.bridge_id || "ros2"})` : "Waiting for ROS 2 bridge…";
+        const bridgedCount = (ros2.bridged_cameras || []).length;
+        document.getElementById("ros2-bridged-pill").textContent = `Bridged Cams: ${bridgedCount} (${ros2.bridged_frames || 0} frames)`;
+
+        const rBody = document.getElementById("ros2-topics-body");
+        const topics = ros2.topics || [];
+        if (topics.length > 0) {
+          rBody.innerHTML = topics.map(t => {
+            const isObj = typeof t === "object" && t !== null;
+            const name = isObj ? t.topic : String(t);
+            const mtype = isObj ? (t.msg_type || "-") : "-";
+            const pubs = isObj ? (t.publishers ?? 0) : 0;
+            const hz = isObj ? Number(t.hz || 0).toFixed(1) : "0.0";
+            const active = isObj ? Boolean(t.active) : false;
+            return `
+              <tr>
+                <td class="mono">${name}</td>
+                <td class="mono">${mtype}</td>
+                <td>${pubs}</td>
+                <td class="mono">${hz} Hz</td>
+                <td><span class="pill"><span class="dot ${active ? "ok" : "warn"}"></span>${active ? "active" : "waiting"}</span></td>
+              </tr>
+            `;
+          }).join("");
+        } else {
+          rBody.innerHTML = '<tr><td colspan="5" style="color: var(--muted)">No ROS 2 topics configured.</td></tr>';
+        }
+      } else {
+        ros2Panel.classList.remove("visible");
       }
 
       if (!initializedCheckboxes) {

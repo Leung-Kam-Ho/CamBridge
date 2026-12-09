@@ -12,24 +12,40 @@ uv sync --extra dev
 uv run cambridge devices
 ```
 
-### Phase 1 — Single-Machine Standalone Mode
+### 1. Single-Machine Standalone Mode (No ROS 2 / Docker Required)
 
 ```bash
 # Live multi-camera Web UI + synchronized MCAP/MP4 recording (press R to start/stop)
-uv run cambridge run --config configs/standalone_mock.yaml
+uv run cambridge run --config configs/standalone_mock.yaml --port 8090
 
 # Headless CLI recording
 uv run cambridge record --config configs/standalone_mock.yaml --duration 5
 ```
 
-### Phase 2 — 2-PC Distributed Mode (Zenoh + Clock Monitor + Auto MCAP Merge)
+### 2. Multi-PC Distributed Mode (Zenoh + Clock Monitor + Auto MCAP Merge)
 
 ```bash
-# On PC 1 (embedded Zenoh router + Web UI + PC 1's 3 cameras):
-uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1
+# PC 1 (embedded Zenoh router + Web UI + PC 1's 3 cameras):
+uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1 --port 8090
 
-# On PC 2 (connects over unicast TCP to PC 1, streams previews + records PC 2's 3 cameras locally):
+# PC 2 (connects over unicast TCP to PC 1, streams previews + records locally):
 uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/127.0.0.1:7447
 ```
 
-When you stop recording from the Web UI (or API), the controller automatically pulls remote `.mcap` files over Zenoh and merges all 6 camera topics into one timestamp-aligned ROS 2 `.mcap`.
+### 3. macOS Host + ROS 2 in Docker (or Native Linux ROS 2)
+
+```bash
+# Terminal 1 (on macOS host — native camera capture + Zenoh router + Web UI):
+uv run cambridge ctl --config configs/macos_ros2_docker.yaml --with-local-agent mac_host --port 8090
+
+# Terminal 2 (ROS 2 Jazzy in Docker on macOS — bridges cameras into ROS 2 & records ROS 2 topics):
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+
+# Or on Linux (host networking):
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
+
+# Or test locally without Docker using the synthetic ROS 2 runtime:
+uv run cambridge ros2-bridge --config configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
+```
+
+Every recorded and merged `.mcap` automatically writes a sibling ROS 2 `metadata.yaml`, so you can replay sessions directly with `ros2 bag play <session_dir>` or `ros2 bag play <file>.mcap`, or inspect them natively in Foxglove Studio.

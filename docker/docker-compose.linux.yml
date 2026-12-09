@@ -1,0 +1,14 @@
+# Linux override: uses host networking for native DDS discovery alongside Zenoh
+# Usage:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
+
+services:
+  ros2-bridge:
+    network_mode: host
+    environment:
+      ZENOH_CONNECT: ${ZENOH_CONNECT:-tcp/127.0.0.1:7447}
+    # Uncomment to pass USB cameras directly into Docker on Linux if desired:
+    # devices:
+    #   - /dev/video0:/dev/video0
+    # volumes:
+    #   - /dev/v4l:/dev/v4l:ro

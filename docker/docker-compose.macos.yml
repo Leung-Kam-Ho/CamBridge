@@ -1,0 +1,10 @@
+# macOS override: connects Docker ROS 2 container to the native macOS host Zenoh router
+# Usage:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+
+services:
+  ros2-bridge:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ZENOH_CONNECT: ${ZENOH_CONNECT:-tcp/host.docker.internal:7447}

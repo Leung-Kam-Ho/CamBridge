@@ -10,6 +10,8 @@ from pathlib import Path
 from mcap.reader import make_reader
 from mcap.writer import CompressionType, Writer
 
+from cambridge.recorder.ros2_metadata import write_ros2_bag_metadata
+
 _COMPRESSION_MAP = {
     "none": CompressionType.NONE,
     "lz4": CompressionType.LZ4,
@@ -135,8 +137,10 @@ def merge_mcap_files(
             )
             writer.finish()
 
+        metadata_path = write_ros2_bag_metadata(out)
         return {
             "output_path": str(out),
+            "metadata_path": str(metadata_path),
             "total_messages": total_messages,
             "topic_counts": topic_counts,
         }

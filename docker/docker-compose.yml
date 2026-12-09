@@ -1,0 +1,18 @@
+services:
+  ros2-bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        ROS_DISTRO: ${ROS_DISTRO:-jazzy}
+    image: cambridge-ros2:${ROS_DISTRO:-jazzy}
+    container_name: cambridge-ros2-bridge
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
+      CAMBRIDGE_CONFIG: ${CAMBRIDGE_CONFIG:-/workspace/configs/macos_ros2_docker.yaml}
+      ZENOH_CONNECT: ${ZENOH_CONNECT:-tcp/host.docker.internal:7447}
+    volumes:
+      - ../configs:/workspace/configs:ro
+      - ../recordings:/workspace/recordings
+    restart: unless-stopped

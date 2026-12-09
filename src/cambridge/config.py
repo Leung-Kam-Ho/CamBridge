@@ -72,11 +72,15 @@ class RecordingConfig(BaseModel):
 
 
 class ROS2Config(BaseModel):
-    """ROS 2 bridge and topic recording configuration (Phase 3)."""
+    """ROS 2 bridge and topic recording configuration."""
 
     enabled: bool = False
+    bridge_id: str = "ros2_bridge"
     domain_id: int = 0
     topics: list[str] = Field(default_factory=list)
+    record_bridged_cameras: bool = False
+    storage_dir: str = "./recordings"
+    qos_best_effort: bool = True
 
 
 class ClockConfig(BaseModel):

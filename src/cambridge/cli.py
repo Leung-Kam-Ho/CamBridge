@@ -25,6 +25,7 @@ from cambridge.config import (
 )
 from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
 from cambridge.recorder import merge_mcap_files
+from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
 from cambridge.ui import create_app
 
 app = typer.Typer(
@@ -395,6 +396,57 @@ def ctl(
         )
     finally:
         orchestrator.stop()
+
+
+@app.command("ros2-bridge")
+def ros2_bridge(
+    config: Path = typer.Option(..., "--config", "-c", help="Path to cambridge YAML config."),
+    connect: list[str] | None = typer.Option(
+        None,
+        "--connect",
+        help="Zenoh controller endpoint(s), e.g. tcp/host.docker.internal:7447.",
+    ),
+    bridge_id: str | None = typer.Option(
+        None, "--bridge-id", help="Override ROS 2 bridge agent ID."
+    ),
+    mock_ros2: bool = typer.Option(
+        False,
+        "--mock-ros2",
+        help="Use synthetic MockROS2Runtime instead of rclpy (for testing without ROS 2).",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run the ROS 2 Zenoh->CompressedImage bridge, topic monitor, and MCAP bag recorder."""
+    _setup_logging(verbose)
+    cfg = load_config(config)
+    runtime = MockROS2Runtime(monitored_topics=cfg.ros2.topics) if mock_ros2 else None
+    bridge = ROS2BridgeAgent(
+        config=cfg,
+        connect=connect,
+        bridge_id=bridge_id,
+        runtime=runtime,
+    )
+
+    stop_requested = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    bridge.start()
+    console.print(
+        f"[bold green]CamBridge ROS 2 Bridge[/bold green] [cyan]{bridge.bridge_id}[/cyan] online "
+        f"(connect={bridge._connect}, topics={cfg.ros2.topics})"
+    )
+    try:
+        while not stop_requested:
+            time.sleep(0.2)
+    finally:
+        bridge.stop()
+        console.print(f"[yellow]ROS 2 Bridge {bridge.bridge_id} stopped.[/yellow]")
 
 
 if __name__ == "__main__":

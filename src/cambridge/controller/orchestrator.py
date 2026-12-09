@@ -58,11 +58,15 @@ class _RemotePreviewCache:
 @dataclass
 class _MachineRecord:
     machine_id: str
+    role: str = "camera"
     host: str = ""
     os_name: str = ""
     last_seen_mono: float = 0.0
     recording: dict[str, object] = field(default_factory=dict)
     cameras: list[dict[str, object]] = field(default_factory=list)
+    ros2_topics: list[dict[str, object]] = field(default_factory=list)
+    bridged_cameras: list[str] = field(default_factory=list)
+    bridged_frames: int = 0
     clock: ClockHealth | None = None
     chrony: dict[str, object] | None = None
 
@@ -165,11 +169,15 @@ class MultiHostOrchestrator:
             if rec is None:
                 rec = _MachineRecord(machine_id=mid)
                 self._machines[mid] = rec
+            rec.role = str(data.get("role", rec.role))
             rec.host = str(data.get("host", rec.host))
             rec.os_name = str(data.get("os", rec.os_name))
             rec.last_seen_mono = now_mono
             rec.recording = data.get("recording", {})
             rec.cameras = data.get("cameras", [])
+            rec.ros2_topics = data.get("ros2_topics", [])
+            rec.bridged_cameras = data.get("bridged_cameras", [])
+            rec.bridged_frames = int(data.get("bridged_frames", 0))
             rec.chrony = data.get("chrony")
             for cam in rec.cameras:
                 cid = str(cam["camera_id"])
@@ -481,6 +489,7 @@ class MultiHostOrchestrator:
                 machines_out.append(
                     {
                         "id": mid,
+                        "role": rec.role,
                         "host": rec.host,
                         "os": rec.os_name or "-",
                         "online": online,
@@ -493,6 +502,34 @@ class MultiHostOrchestrator:
                 )
                 if online:
                     cameras_out.extend(rec.cameras)
+
+            ros2_connected = False
+            ros2_bridge_id: str | None = None
+            ros2_topics_live: list[dict[str, object]] = [
+                {
+                    "topic": t,
+                    "msg_type": "",
+                    "publishers": 0,
+                    "hz": 0.0,
+                    "messages_seen": 0,
+                    "active": False,
+                }
+                for t in self.config.ros2.topics
+            ]
+            ros2_bridged_cameras: list[str] = []
+            ros2_bridged_frames = 0
+            for mid, rec in self._machines.items():
+                online = (
+                    rec.last_seen_mono > 0
+                    and (now_mono - rec.last_seen_mono) <= _OFFLINE_TIMEOUT_S
+                )
+                if rec.role == "ros2" and online:
+                    ros2_connected = True
+                    ros2_bridge_id = mid
+                    ros2_topics_live = list(rec.ros2_topics)
+                    ros2_bridged_cameras = list(rec.bridged_cameras)
+                    ros2_bridged_frames = rec.bridged_frames
+                    break
 
             active = self._active_session_id is not None
             elapsed_s = (
@@ -520,8 +557,12 @@ class MultiHostOrchestrator:
                     "write_mp4": self.config.recording.write_mp4,
                 },
                 "ros2": {
-                    "enabled": self.config.ros2.enabled,
-                    "topics": self.config.ros2.topics,
+                    "enabled": self.config.ros2.enabled or ros2_connected,
+                    "connected": ros2_connected,
+                    "bridge_id": ros2_bridge_id,
+                    "bridged_cameras": ros2_bridged_cameras,
+                    "bridged_frames": ros2_bridged_frames,
+                    "topics": ros2_topics_live,
                 },
                 "cameras": cameras_out,
                 "recent_sessions": list(self._recent_sessions),

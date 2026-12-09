@@ -15,6 +15,7 @@ from cambridge.config import RecordingConfig
 from cambridge.protocol import CapturedFrame
 from cambridge.recorder.mcap_writer import McapCameraWriter
 from cambridge.recorder.mp4_writer import Mp4CameraWriter
+from cambridge.recorder.ros2_metadata import write_ros2_bag_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,10 @@ class SessionRecorder:
 
         if self._mcap_writer is not None:
             self._mcap_writer.close()
+            try:
+                write_ros2_bag_metadata(self._mcap_writer.output_path)
+            except Exception:
+                logger.exception("Failed writing ROS 2 metadata.yaml")
         if self._mp4_writer is not None:
             self._mp4_writer.close()
 

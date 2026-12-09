@@ -1,0 +1,84 @@
+# macOS Host (native camera capture) + ROS 2 in Docker (Zenoh bridge & topic recorder)
+#
+# Terminal 1 (on macOS host — native AVFoundation/mock cameras + Zenoh router + Web UI):
+#   uv run cambridge ctl --config configs/macos_ros2_docker.yaml --with-local-agent mac_host --port 8090
+#
+# Terminal 2 (ROS 2 in Docker — bridges cameras into ROS 2 & records ROS 2 topics):
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+#
+# Or test without Docker using the built-in mock ROS 2 runtime:
+#   uv run cambridge ros2-bridge --config configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
+
+session_prefix: ros2_session
+
+recording:
+  # "distributed" = host writes camera MCAP locally, Docker writes ROS 2 topics MCAP, controller merges both
+  # "centralized" = Docker ros2 bag records bridged cameras + ROS 2 topics live into one bag
+  mode: distributed
+  output_dir: ./recordings
+  write_mcap: true
+  write_mp4: false
+  mcap_compression: none
+
+transport:
+  namespace: cambridge
+  listen:
+    - tcp/0.0.0.0:7447
+  connect:
+    - tcp/127.0.0.1:7447
+  # Enable full-rate frame streaming so ROS 2 receives live sensor_msgs/msg/CompressedImage topics
+  publish_full_stream: true
+  start_barrier_ms: 250
+  auto_merge: true
+  apply_clock_offset_on_merge: false
+
+clock:
+  warn_offset_ms: 2.0
+  error_offset_ms: 10.0
+
+ros2:
+  enabled: true
+  bridge_id: ros2_bridge
+  domain_id: 0
+  qos_best_effort: true
+  record_bridged_cameras: false
+  storage_dir: ./recordings
+  topics:
+    - /joint_states
+    - /imu/data
+    - /tf
+
+ui:
+  host: 127.0.0.1
+  port: 8090
+  preview_max_fps: 15.0
+
+machines:
+  - id: mac_host
+    host: 127.0.0.1
+    storage_dir: ./recordings
+    cameras:
+      - id: cam_left
+        name: Left Camera
+        backend: mock
+        device_id: mock://0
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_right
+        name: Right Camera
+        backend: mock
+        device_id: mock://1
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: cam_overhead
+        name: Overhead Camera
+        backend: mock
+        device_id: mock://2
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
