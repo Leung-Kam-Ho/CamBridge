@@ -165,6 +165,7 @@ class LocalAgent:
         self,
         config: CamBridgeConfig,
         machine_id: str | None = None,
+        on_frame_hook: Callable[[CapturedFrame], None] | None = None,
     ) -> None:
         self.config = config
         self.machine: MachineConfig = config.get_machine(machine_id)
@@ -172,6 +173,7 @@ class LocalAgent:
         self._recorder: SessionRecorder | None = None
         self._recent_sessions: deque[SessionSummary] = deque(maxlen=20)
         self._runners: dict[str, CameraRunner] = {}
+        self._on_frame_hook = on_frame_hook
 
         for cam_cfg in self.machine.cameras:
             if cam_cfg.enabled:
@@ -213,6 +215,11 @@ class LocalAgent:
                 runner = self._runners.get(frame.camera_id)
                 if runner is not None:
                     runner.record_drop()
+        if self._on_frame_hook is not None:
+            try:
+                self._on_frame_hook(frame)
+            except Exception:
+                logger.exception("Error in LocalAgent frame hook")
 
     def start_recording(
         self,

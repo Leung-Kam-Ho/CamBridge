@@ -91,6 +91,25 @@
 
     main { padding: 18px 20px; max-width: 1680px; margin: 0 auto; }
 
+    .machines-bar {
+      display: none;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .machines-bar.visible { display: flex; }
+    .machine-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.8rem;
+    }
+    .machine-chip .meta { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem; }
+
     .cam-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
@@ -167,7 +186,7 @@
     <div class="brand">
       <span>CamBridge</span>
       <span class="pill" id="machine-pill"><span class="dot ok"></span><span id="machine-id">connecting...</span></span>
-      <span class="pill" id="clock-pill"><span class="dot ok"></span><span id="clock-info">Clock: 0.0 ms</span></span>
+      <span class="pill" id="clock-pill"><span class="dot ok" id="clock-dot"></span><span id="clock-info">Clock: 0.0 ms</span></span>
       <span class="pill" id="rec-pill"><span class="dot" id="rec-dot"></span><span id="rec-status">Idle</span></span>
     </div>
 
@@ -180,6 +199,7 @@
   </header>
 
   <main>
+    <section class="machines-bar" id="machines-bar"></section>
     <div class="cam-grid" id="cam-grid"></div>
 
     <section class="sessions">
@@ -220,6 +240,7 @@
             <div class="cam-title">
               <span class="dot" id="dot-${cam.camera_id}"></span>
               <span>${cam.name}</span>
+              <span class="pill">${cam.machine_id}</span>
               <span class="pill">${cam.width}x${cam.height} ${cam.codec.toUpperCase()}</span>
             </div>
             <span class="cam-topic">${cam.topic}</span>
@@ -241,7 +262,31 @@
 
     function applySnapshot(data) {
       document.getElementById("machine-id").textContent = `${data.machine_id} (${data.mode})`;
-      document.getElementById("clock-info").textContent = `Clock: ${data.clock.offset_ms.toFixed(1)} ms`;
+      document.getElementById("clock-info").textContent = `Clock: ${data.clock.offset_ms.toFixed(2)} ms`;
+      const clockDot = document.getElementById("clock-dot");
+      if (clockDot) {
+        clockDot.className = "dot " + (data.clock.status === "error" ? "err" : data.clock.status === "warn" ? "warn" : "ok");
+      }
+
+      const machinesBar = document.getElementById("machines-bar");
+      if (data.machines && data.machines.length > 0) {
+        machinesBar.classList.add("visible");
+        machinesBar.innerHTML = data.machines.map(m => {
+          const onlineCls = m.online ? "ok" : "err";
+          const clkCls = m.clock_status === "error" ? "err" : m.clock_status === "warn" ? "warn" : m.online ? "ok" : "";
+          const offsetTxt = m.online ? `skew ${Number(m.clock_offset_ms || 0).toFixed(2)}ms · rtt ${Number(m.rtt_ms || 0).toFixed(2)}ms` : "offline";
+          return `
+            <div class="machine-chip">
+              <span class="dot ${onlineCls}"></span>
+              <strong>${m.id}</strong>
+              <span class="meta">${m.os} · ${m.camera_count} cams</span>
+              <span class="pill"><span class="dot ${clkCls}"></span>${offsetTxt}</span>
+            </div>
+          `;
+        }).join("");
+      } else {
+        machinesBar.classList.remove("visible");
+      }
 
       if (!initializedCheckboxes) {
         document.getElementById("chk-mcap").checked = Boolean(data.recording.write_mcap);

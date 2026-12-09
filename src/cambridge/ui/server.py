@@ -1,4 +1,8 @@
-"""FastAPI server providing REST controls, WebSocket telemetry, and MJPEG previews."""
+"""FastAPI server providing REST controls, WebSocket telemetry, and MJPEG previews.
+
+Works seamlessly with both LocalAgent (single-machine standalone) and
+MultiHostOrchestrator (multi-PC distributed Zenoh mode).
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
@@ -15,6 +20,8 @@ from pydantic import BaseModel
 from cambridge.capture import discover_all_devices
 from cambridge.config import CamBridgeConfig
 from cambridge.controller.local_agent import LocalAgent
+from cambridge.controller.orchestrator import MultiHostOrchestrator
+from cambridge.protocol import CapturedFrame
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -29,24 +36,56 @@ def create_app(
     config: CamBridgeConfig,
     machine_id: str | None = None,
     agent: LocalAgent | None = None,
+    orchestrator: MultiHostOrchestrator | None = None,
 ) -> FastAPI:
-    """Build the FastAPI application bound to a LocalAgent instance."""
-    owned_agent = agent is None
-    local_agent = agent or LocalAgent(config=config, machine_id=machine_id)
+    """Build the FastAPI application bound to a LocalAgent or MultiHostOrchestrator."""
+    if agent is not None and orchestrator is not None:
+        raise ValueError("Pass either 'agent' or 'orchestrator', not both.")
+
+    owned_controller = agent is None and orchestrator is None
+    controller: Any = orchestrator or agent or LocalAgent(config=config, machine_id=machine_id)
+    is_orchestrator = isinstance(controller, MultiHostOrchestrator)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if owned_agent:
-            local_agent.start()
+        if owned_controller:
+            controller.start()
         try:
             yield
         finally:
-            if owned_agent:
-                local_agent.stop()
+            if owned_controller:
+                controller.stop()
 
     app = FastAPI(title="CamBridge", version="0.1.0", lifespan=lifespan)
-    app.state.agent = local_agent
+    app.state.controller = controller
     app.state.config = config
+
+    def _has_camera(camera_id: str) -> bool:
+        if is_orchestrator:
+            return bool(controller.has_camera(camera_id))
+        return controller.get_runner(camera_id) is not None
+
+    def _get_latest_frame(camera_id: str) -> CapturedFrame | None:
+        if is_orchestrator:
+            return controller.get_latest_frame(camera_id)
+        runner = controller.get_runner(camera_id)
+        return runner.get_latest_frame() if runner is not None else None
+
+    def _wait_next_frame(camera_id: str, last_seq: int, timeout: float) -> CapturedFrame | None:
+        if is_orchestrator:
+            return controller.wait_for_next_frame(camera_id, last_seq, timeout=timeout)
+        runner = controller.get_runner(camera_id)
+        if runner is None:
+            return None
+        return runner.wait_for_next_frame(last_seq, timeout=timeout)
+
+    def _camera_still_active(camera_id: str) -> bool:
+        if is_orchestrator:
+            return bool(controller.has_camera(camera_id))
+        runner = controller.get_runner(camera_id)
+        if runner is None:
+            return False
+        return runner.get_stats().status in ("starting", "streaming", "recording")
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -55,7 +94,7 @@ def create_app(
 
     @app.get("/api/status")
     async def get_status() -> dict[str, object]:
-        return local_agent.get_snapshot()
+        return controller.get_snapshot()
 
     @app.get("/api/devices")
     async def get_devices(include_mock: bool = False) -> dict[str, object]:
@@ -65,34 +104,37 @@ def create_app(
     @app.post("/api/recording/start")
     async def start_recording(req: StartRecordingRequest | None = None) -> dict[str, object]:
         body = req or StartRecordingRequest()
-        sid = local_agent.start_recording(
-            session_id=body.session_id,
-            write_mcap=body.write_mcap,
-            write_mp4=body.write_mp4,
-        )
+        try:
+            sid = await asyncio.to_thread(
+                controller.start_recording,
+                session_id=body.session_id,
+                write_mcap=body.write_mcap,
+                write_mp4=body.write_mp4,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "recording", "session_id": sid}
 
     @app.post("/api/recording/stop")
     async def stop_recording() -> dict[str, object]:
-        summary = local_agent.stop_recording()
+        summary = await asyncio.to_thread(controller.stop_recording)
         if summary is None:
             return {"status": "idle", "summary": None}
-        return {"status": "stopped", "summary": summary.to_dict()}
+        payload = summary.to_dict() if hasattr(summary, "to_dict") else summary
+        return {"status": "stopped", "summary": payload}
 
     @app.get("/api/cameras/{camera_id}/snapshot.jpg")
     async def camera_snapshot(camera_id: str) -> Response:
-        runner = local_agent.get_runner(camera_id)
-        if runner is None:
+        if not _has_camera(camera_id):
             raise HTTPException(status_code=404, detail=f"Unknown camera: {camera_id}")
-        frame = runner.get_latest_frame()
+        frame = _get_latest_frame(camera_id)
         if frame is None:
             raise HTTPException(status_code=503, detail="No frame available yet")
         return Response(content=frame.data, media_type="image/jpeg")
 
     @app.get("/api/cameras/{camera_id}/mjpeg")
     async def camera_mjpeg(camera_id: str) -> StreamingResponse:
-        runner = local_agent.get_runner(camera_id)
-        if runner is None:
+        if not _has_camera(camera_id):
             raise HTTPException(status_code=404, detail=f"Unknown camera: {camera_id}")
 
         min_interval = 1.0 / max(1.0, config.ui.preview_max_fps)
@@ -101,9 +143,9 @@ def create_app(
             last_seq = -1
             last_sent = 0.0
             while True:
-                frame = await asyncio.to_thread(runner.wait_for_next_frame, last_seq, 0.5)
+                frame = await asyncio.to_thread(_wait_next_frame, camera_id, last_seq, 0.5)
                 if frame is None:
-                    if runner.get_stats().status not in ("starting", "streaming", "recording"):
+                    if not _camera_still_active(camera_id):
                         break
                     continue
                 now = time.monotonic()
@@ -131,7 +173,7 @@ def create_app(
         await ws.accept()
         try:
             while True:
-                await ws.send_json(local_agent.get_snapshot())
+                await ws.send_json(controller.get_snapshot())
                 await asyncio.sleep(0.25)
         except WebSocketDisconnect:
             return

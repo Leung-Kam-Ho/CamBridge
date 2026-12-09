@@ -23,7 +23,7 @@ from cambridge.config import (
     load_config,
     save_config,
 )
-from cambridge.controller import LocalAgent
+from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
 from cambridge.recorder import merge_mcap_files
 from cambridge.ui import create_app
 
@@ -298,6 +298,103 @@ def inspect(
                 str(cnt),
             )
         console.print(table)
+
+
+@app.command()
+def agent(
+    config: Path = typer.Option(..., "--config", "-c", help="Path to cambridge YAML config."),
+    machine: str = typer.Option(..., "--machine", "-m", help="Machine ID to run on this host."),
+    connect: list[str] | None = typer.Option(
+        None, "--connect", help="Zenoh controller endpoint(s), e.g. tcp/192.168.1.10:7447."
+    ),
+    full_stream: bool | None = typer.Option(
+        None,
+        "--full-stream/--no-full-stream",
+        help="Publish full-rate compressed frames over Zenoh (for live ROS 2 bridge).",
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run a headless host camera agent connected to a central CamBridge controller."""
+    _setup_logging(verbose)
+    cfg = load_config(config)
+    dist_agent = DistributedAgent(
+        config=cfg,
+        machine_id=machine,
+        connect=connect,
+        publish_full_stream=full_stream,
+    )
+
+    stop_requested = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    dist_agent.start()
+    console.print(
+        f"[bold green]CamBridge Agent[/bold green] [cyan]{machine}[/cyan] online "
+        f"(cameras={dist_agent.local_agent.camera_ids}, connect={dist_agent._connect})"
+    )
+    try:
+        while not stop_requested:
+            time.sleep(0.2)
+    finally:
+        dist_agent.stop()
+        console.print(f"[yellow]Agent {machine} stopped.[/yellow]")
+
+
+@app.command()
+def ctl(
+    config: Path = typer.Option(..., "--config", "-c", help="Path to cambridge YAML config."),
+    with_local_agent: str | None = typer.Option(
+        None,
+        "--with-local-agent",
+        "-l",
+        help="Also run an in-process camera agent for this machine ID (e.g. pc1).",
+    ),
+    listen: list[str] | None = typer.Option(
+        None, "--listen", help="Zenoh router listen endpoint(s), e.g. tcp/0.0.0.0:7447."
+    ),
+    host: str | None = typer.Option(None, "--host", help="Override Web UI bind host."),
+    port: int | None = typer.Option(None, "--port", "-p", help="Override Web UI port."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", help="Override merged recording output directory."
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run the multi-PC Zenoh controller + Web UI dashboard."""
+    _setup_logging(verbose)
+    cfg = load_config(config)
+    if output_dir is not None:
+        cfg.recording.output_dir = str(output_dir)
+
+    orchestrator = MultiHostOrchestrator(
+        config=cfg,
+        listen=listen,
+        local_machine_id=with_local_agent,
+    )
+    web_app = create_app(cfg, orchestrator=orchestrator)
+
+    bind_host = host or cfg.ui.host
+    bind_port = port or cfg.ui.port
+    orchestrator.start()
+    console.print(
+        f"[bold green]CamBridge Controller[/bold green] "
+        f"Zenoh={orchestrator._listen} | "
+        f"Web UI=[link=http://{bind_host}:{bind_port}]http://{bind_host}:{bind_port}[/link]"
+    )
+    try:
+        uvicorn.run(
+            web_app,
+            host=bind_host,
+            port=bind_port,
+            log_level="warning" if not verbose else "info",
+        )
+    finally:
+        orchestrator.stop()
 
 
 if __name__ == "__main__":

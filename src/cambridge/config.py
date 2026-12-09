@@ -94,6 +94,20 @@ class UIConfig(BaseModel):
     preview_max_fps: float = Field(default=15.0, gt=0.0, le=60.0)
 
 
+class TransportConfig(BaseModel):
+    """Zenoh transport and multi-PC orchestration settings."""
+
+    namespace: str = "cambridge"
+    listen: list[str] = Field(default_factory=lambda: ["tcp/0.0.0.0:7447"])
+    connect: list[str] = Field(default_factory=list)
+    publish_full_stream: bool = False
+    start_barrier_ms: int = Field(default=250, ge=0, le=5000)
+    auto_merge: bool = True
+    apply_clock_offset_on_merge: bool = False
+    heartbeat_interval_s: float = Field(default=0.5, gt=0.05, le=10.0)
+    clock_probe_interval_s: float = Field(default=2.0, gt=0.2, le=60.0)
+
+
 class CamBridgeConfig(BaseModel):
     """Root configuration for CamBridge."""
 
@@ -102,6 +116,7 @@ class CamBridgeConfig(BaseModel):
     ui: UIConfig = Field(default_factory=UIConfig)
     clock: ClockConfig = Field(default_factory=ClockConfig)
     ros2: ROS2Config = Field(default_factory=ROS2Config)
+    transport: TransportConfig = Field(default_factory=TransportConfig)
     machines: list[MachineConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

@@ -201,6 +201,6 @@ class SessionRecorder:
             mp4_paths=[str(p) for p in self._mp4_writer.video_paths] if self._mp4_writer else [],
             timestamps_path=str(self._mp4_writer.timestamps_path) if self._mp4_writer else None,
         )
-        manifest_path = self.session_dir / "session_manifest.json"
+        manifest_path = self.session_dir / f"session_manifest_{self.machine_id}.json"
         manifest_path.write_text(json.dumps(summary.to_dict(), indent=2), encoding="utf-8")
         return summary

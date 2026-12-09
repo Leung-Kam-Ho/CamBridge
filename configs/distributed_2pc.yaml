@@ -1,0 +1,99 @@
+# Example 2-PC Distributed Configuration (3 cameras on PC 1 + 3 cameras on PC 2 = 6 total)
+#
+# Quick test on a single machine (using mock cameras):
+#   Terminal 1 (Controller + PC 1 local agent):
+#     uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1
+#   Terminal 2 (Simulated PC 2 remote agent):
+#     uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/127.0.0.1:7447
+#
+# Across two real machines on LAN (replace 192.168.1.10 with PC 1's IP and switch backends to avfoundation/v4l2):
+#   PC 1: uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1 --host 0.0.0.0
+#   PC 2: uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/192.168.1.10:7447
+
+session_prefix: dual_pc
+
+recording:
+  mode: distributed
+  output_dir: ./recordings
+  write_mcap: true
+  write_mp4: false
+  mcap_compression: none
+
+transport:
+  namespace: cambridge
+  listen:
+    - tcp/0.0.0.0:7447
+  connect:
+    - tcp/127.0.0.1:7447
+  publish_full_stream: false
+  start_barrier_ms: 250
+  auto_merge: true
+  apply_clock_offset_on_merge: false
+
+clock:
+  warn_offset_ms: 2.0
+  error_offset_ms: 10.0
+
+ui:
+  host: 127.0.0.1
+  port: 8080
+  preview_max_fps: 12.0
+
+machines:
+  - id: pc1
+    host: 192.168.1.10
+    storage_dir: ./recordings
+    cameras:
+      - id: pc1_cam_0
+        name: PC1 Left
+        backend: mock
+        device_id: mock://0
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: pc1_cam_1
+        name: PC1 Center
+        backend: mock
+        device_id: mock://1
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: pc1_cam_2
+        name: PC1 Right
+        backend: mock
+        device_id: mock://2
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+
+  - id: pc2
+    host: 192.168.1.11
+    storage_dir: ./recordings
+    cameras:
+      - id: pc2_cam_0
+        name: PC2 Wrist Left
+        backend: mock
+        device_id: mock://3
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: pc2_cam_1
+        name: PC2 Wrist Right
+        backend: mock
+        device_id: mock://4
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg
+      - id: pc2_cam_2
+        name: PC2 Overhead
+        backend: mock
+        device_id: mock://5
+        width: 640
+        height: 480
+        fps: 30.0
+        pixel_format: mjpeg

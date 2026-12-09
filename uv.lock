@@ -84,6 +84,7 @@ source = { editable = "." }
 dependencies = [
     { name = "av", version = "18.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "av", version = "19.0.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "eclipse-zenoh" },
     { name = "fastapi" },
     { name = "mcap" },
     { name = "pillow" },
@@ -113,6 +114,7 @@ zenoh = [
 [package.metadata]
 requires-dist = [
     { name = "av", specifier = ">=13.0.0" },
+    { name = "eclipse-zenoh", specifier = ">=1.0.0" },
     { name = "eclipse-zenoh", marker = "extra == 'zenoh'", specifier = ">=1.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.2" },
