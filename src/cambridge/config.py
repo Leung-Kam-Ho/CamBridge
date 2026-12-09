@@ -74,6 +74,15 @@ class RecordingConfig(BaseModel):
     write_mcap: bool = True
     write_mp4: bool = False
     mcap_compression: McapCompression = "none"
+    segment_duration_s: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Auto-save rolling segment interval in seconds (e.g. 60 or 300). "
+            "Each completed segment is cleanly flushed and finalized on disk for crash safety. "
+            "Omit or set null for a single continuous file."
+        ),
+    )
 
 
 class ROS2Config(BaseModel):
