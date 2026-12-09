@@ -10,7 +10,7 @@ import av
 from mcap.writer import CompressionType, Writer
 from PIL import Image
 
-from cambridge.exporter import export_mcap_to_mp4, format_ros2_message
+from cambridge.exporter import _plan_video_groups, export_mcap_to_mp4, format_ros2_message
 from cambridge.recorder.cdr import (
     ROS2_COMPRESSED_IMAGE_SCHEMA,
     ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
@@ -122,3 +122,76 @@ def test_export_mcap_to_composite_mp4(tmp_path: Path) -> None:
         assert len(decoded_frames) >= 5
         assert decoded_frames[0].width == 640
         assert decoded_frames[0].height == 240
+
+
+def test_auto_split_six_1080p_cameras_into_two_4k_videos() -> None:
+    topics = [f"/cam/c{i}/compressed" for i in range(6)]
+    groups = _plan_video_groups(
+        cam_topics=topics,
+        tile_width=1920,
+        tile_height=1080,
+        cols=None,
+        split=None,
+        per_camera=False,
+    )
+    assert len(groups) == 2
+    assert groups[0] == (topics[:3], 2, 2)  # 3840x2160 (4K UHD)
+    assert groups[1] == (topics[3:], 2, 2)  # 3840x2160 (4K UHD)
+
+    per_cam = _plan_video_groups(
+        cam_topics=topics,
+        tile_width=1920,
+        tile_height=1080,
+        cols=None,
+        split=None,
+        per_camera=True,
+    )
+    assert len(per_cam) == 6
+    assert all(cols == 1 and rows == 1 for _ts, cols, rows in per_cam)
+
+
+def test_export_split_into_two_mp4_files(tmp_path: Path) -> None:
+    mcap_path = tmp_path / "session.mcap"
+    mp4_base = tmp_path / "out.mp4"
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (160, 120), (80, 160, 220)).save(img_buf, format="JPEG")
+    jpeg = img_buf.getvalue()
+
+    base_ns = 1_735_000_000_000_000_000
+    with mcap_path.open("wb") as f:
+        writer = Writer(f, compression=CompressionType.NONE)
+        writer.start(profile="ros2", library="test")
+        img_schema = writer.register_schema(
+            name=ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
+            encoding="ros2msg",
+            data=ROS2_COMPRESSED_IMAGE_SCHEMA.encode("utf-8"),
+        )
+        channels = [
+            writer.register_channel(
+                topic=f"/cam/c{i}/compressed", message_encoding="cdr", schema_id=img_schema
+            )
+            for i in range(4)
+        ]
+        for step in range(4):
+            ts = base_ns + step * 50_000_000
+            for idx, ch in enumerate(channels):
+                writer.add_message(
+                    ch, ts, encode_compressed_image_cdr(ts, f"c{idx}", "jpeg", jpeg), ts, step
+                )
+        writer.finish()
+
+    res = export_mcap_to_mp4(
+        mcap_path=mcap_path,
+        output_path=mp4_base,
+        fps=20.0,
+        tile_width=320,
+        tile_height=240,
+        split=2,
+    )
+    assert len(res["outputs"]) == 2
+    for item in res["outputs"]:
+        p = Path(str(item["path"]))
+        assert p.exists()
+        assert p.stat().st_size > 0
+        assert len(item["cameras"]) == 2

@@ -290,7 +290,9 @@ def _plan_video_groups(
         else:
             # Prefer layouts that stay within 4K width when possible (e.g., 3x 1080p -> 2x2 4K UHD)
             max_cols_4k = max(1, _MAX_H264_WIDTH // tile_width)
-            natural_cols = min(3, len(chunk)) if len(chunk) <= 6 else math.ceil(math.sqrt(len(chunk)))
+            natural_cols = (
+                min(3, len(chunk)) if len(chunk) <= 6 else math.ceil(math.sqrt(len(chunk)))
+            )
             g_cols = min(natural_cols, max_cols_4k)
         g_cols = max(1, g_cols)
         g_rows = math.ceil(len(chunk) / g_cols)
@@ -512,10 +514,14 @@ def export_mcap_to_mp4(
                     grid_draw = ImageDraw.Draw(canvas)
                     for c in range(1, part.grid_cols):
                         gx = c * tile_width
-                        grid_draw.line([(gx, 0), (gx, part.canvas_h)], fill=(38, 50, 69, 255), width=2)
+                        grid_draw.line(
+                            [(gx, 0), (gx, part.canvas_h)], fill=(38, 50, 69, 255), width=2
+                        )
                     for r in range(1, part.grid_rows):
                         gy = r * tile_height
-                        grid_draw.line([(0, gy), (part.canvas_w, gy)], fill=(38, 50, 69, 255), width=2)
+                        grid_draw.line(
+                            [(0, gy), (part.canvas_w, gy)], fill=(38, 50, 69, 255), width=2
+                        )
 
                     max_text_w = 0
                     measure = ImageDraw.Draw(canvas)

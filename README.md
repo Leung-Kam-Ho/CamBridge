@@ -178,16 +178,19 @@ uv run cambridge tui --config configs/standalone_mock.yaml
 uv run cambridge inspect recordings/<session_id>/<session_id>_merged.mcap
 ```
 
-### Export a Composite Multi-Camera Grid + ROS 2 HUD `.mp4`
-Combines all camera streams into a synchronized grid video with decoded ROS 2 messages (`JointState`, `Imu`, `Twist`, `String`, etc.) rendered in a bottom-left HUD overlay:
+### Export Composite Multi-Camera + UTC Timestamp + ROS 2 HUD `.mp4`
+Defaults to full **`1920×1080` per camera tile** and **automatically splits into 4K UHD (`3840×2160`) MP4s** when needed (e.g., 6 × 1080p cameras → two synchronized 4K files `_part1.mp4` and `_part2.mp4` with identical start timestamp, frame count, UTC clock, and bottom-left ROS 2 message HUD):
 
 ```bash
-# Saves <mcap_stem>.mp4 next to the MCAP file:
+# Default: 1920x1080 per camera, auto 4K-safe split (6 cams -> 2x 3840x2160 MP4s):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap
 
-# Custom output path, tile size, grid columns, and FPS:
+# Export one individual 1920x1080 MP4 per camera (all synced with the same HUD timestamp):
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap --per-camera
+
+# Or force a single combined MP4 at smaller tile size (e.g. 640x480 -> 1920x960):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap \
-  -o output.mp4 --tile-width 640 --tile-height 480 --cols 3 --fps 30
+  --tile-width 640 --tile-height 480 --split 1 --fps 30
 ```
 
 ### Replay with `ros2 bag play`
