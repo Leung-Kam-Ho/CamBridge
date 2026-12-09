@@ -1,61 +1,253 @@
 # CamBridge
 
-Cross-platform (macOS + Linux) distributed multi-camera and ROS 2 synchronized MCAP recording system.
+Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchronized MCAP recording system.
 
-## Quick Start
+## Key Features
+- **Native Zero-Decode Capture:** Persistent hardware targeting via **AVFoundation** (`uniqueID` + hardware PTS + optional VideoToolbox H.264) on macOS and **V4L2** (`/dev/v4l/by-id` & `/dev/v4l/by-path` + kernel timestamps) on Linux.
+- **Multi-PC Distributed Sync:** Split 6+ USB cameras across multiple machines (e.g. 3 on macOS + 3 on Linux) over **Eclipse Zenoh** unicast TCP (`:7447`), with 2-phase `Prepare → Start(barrier) → Stop` and automatic chunked `.mcap` pull & timestamp-aligned merge.
+- **ROS 2 Bridge & Docker Ready:** Bridges native macOS/Linux cameras into ROS 2 (`sensor_msgs/msg/CompressedImage` + optional `sensor_msgs/msg/CameraInfo`) preserving original host capture timestamps, monitors ROS 2 topics, and merges ROS 2 bag recordings into one unified `.mcap` + `metadata.yaml`.
+- **Clock-Sync Health Monitoring:** Real-time 4-timestamp NTP/RTT skew measurement between all hosts and the Docker VM, plus `chronyc tracking` support.
+- **Standalone & Offline Video Export:** Works without ROS 2 or Docker; exports synchronized multi-camera grid `.mp4` videos with live decoded ROS 2 message HUD overlays.
+- **Web UI + Textual TUI:** Multiplexed WebSocket live multi-camera grid in the browser and an SSH-friendly Textual terminal UI.
+
+---
+
+## 1. Installation
+
+Requires Python 3.11–3.13 and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Install dependencies with uv
+git clone <your-repo-url> CamBridge
+cd CamBridge
 uv sync --extra dev
+```
 
-# Discover connected cameras with persistent hardware IDs
+On **Linux**, make sure your user has access to `/dev/video*`:
+```bash
+sudo usermod -aG video "$USER"
+# Log out and back in for group changes to take effect
+```
+
+On **macOS**, grant Camera permission to your terminal app in **System Settings → Privacy & Security → Camera** when prompted on first capture.
+
+---
+
+## 2. Using Real USB Cameras (macOS & Linux)
+
+### Step A — Discover Persistent Camera IDs
+Device indices (`0, 1, 2` on macOS or `/dev/video0, /dev/video2` on Linux) shift across reboots. Always target cameras using their persistent hardware IDs:
+
+```bash
 uv run cambridge devices
 ```
 
-### 1. Single-Machine Standalone Mode (No ROS 2 / Docker Required)
+This prints a table with each camera's **Persistent Device ID**, backend, transport type, and supported formats/resolutions:
+- **macOS (`avfoundation`):** Uses `AVCaptureDevice.uniqueID` (embeds USB location + model, survives reboots).
+- **Linux (`v4l2`):** Uses `/dev/v4l/by-id/...` (USB serial) or `/dev/v4l/by-path/...` (physical USB port—recommended when plugging in 3+ identical cameras that share an empty/identical serial number).
 
+### Step B — Generate a Starter Config Automatically
 ```bash
-# Live multi-camera Web UI + synchronized MCAP/MP4 recording (press R to start/stop)
-uv run cambridge run --config configs/standalone_mock.yaml --port 8090
+uv run cambridge init-config -o cambridge.yaml
+```
+This writes a ready-to-edit YAML file pre-populated with your connected cameras.
 
-# Headless CLI recording
-uv run cambridge record --config configs/standalone_mock.yaml --duration 5
+### Step C — Configure Resolution, Format, and Optional Calibration
+Edit `cambridge.yaml` (or start from [configs/standalone_macos.yaml](configs/standalone_macos.yaml) / [configs/standalone_linux.yaml](configs/standalone_linux.yaml)):
+
+```yaml
+machines:
+  - id: mac_host
+    host: 127.0.0.1
+    storage_dir: ./recordings
+    cameras:
+      - id: cam_left
+        name: Left USB Camera
+        backend: avfoundation          # "avfoundation" (macOS), "v4l2" (Linux), "auto", or "mock"
+        device_id: "0x14200000046d085e" # Paste Persistent Device ID from `cambridge devices`
+        width: 1920                    # Supports up to 4K/8K (e.g. 3840x2160)
+        height: 1080
+        fps: 30.0
+        pixel_format: mjpeg            # "mjpeg" (recommended) or "h264" (VideoToolbox on macOS / V4L2 H264 on Linux)
+        jpeg_quality: 90               # Used when encoding uncompressed frames to JPEG
+        # Optional: attach ROS/OpenCV calibration YAML to also record & publish CameraInfo
+        calibration_file: configs/sample_calibration.yaml
 ```
 
-### 2. Multi-PC Distributed Mode (Zenoh + Clock Monitor + Auto MCAP Merge)
+> **USB Bandwidth Tips for 3+ Cameras per PC:**
+> - Prefer `pixel_format: mjpeg` (1080p@30fps ≈ 5–10 MB/s per camera; 4K@30fps ≈ 15–30 MB/s).
+> - Spread cameras across **separate physical USB ports / root hubs** rather than one unpowered USB 2.0 hub.
+> - Built-in **Auto-Reconnect Watchdog** (`watchdog.enabled: true`) automatically recovers stalled or momentarily disconnected USB cameras during long runs.
+
+---
+
+## 3. Step-by-Step Usage Guides
+
+### Workflow A — Single-Machine Standalone (No ROS 2 / Docker)
+
+1. **Launch Web UI + live multi-camera preview & recorder:**
+   ```bash
+   uv run cambridge run --config configs/standalone_mock.yaml --port 8090
+   # Or with your real cameras config:
+   uv run cambridge run --config cambridge.yaml --port 8090
+   ```
+   Open `http://127.0.0.1:8090` and press **`R`** (or click **Start Recording**) to start/stop.
+   Check **MP4 + JSONL** in the header (or pass `--write-mp4`) if you also want per-camera `.mp4` + `timestamps.jsonl` alongside `.mcap`.
+
+2. **Or record headlessly from the CLI:**
+   ```bash
+   uv run cambridge record --config cambridge.yaml --duration 10 --write-mp4
+   ```
+
+---
+
+### Workflow B — 2-PC Distributed Mode (3 Cameras on PC 1 + 3 on PC 2)
+
+Works across any mix of **macOS + Linux**, **Linux + Linux**, or **macOS + macOS** over LAN.
+
+1. **On PC 1 (Controller + PC 1's 3 cameras + Web UI):**
+   ```bash
+   uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1 --host 0.0.0.0 --port 8090
+   ```
+2. **On PC 2 (Connects over unicast Zenoh TCP `:7447`):**
+   Replace `lablab.local` with PC 1's hostname or LAN IP:
+   ```bash
+   uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/lablab.local:7447
+   ```
+   *(Add `--full-stream` if you also want PC 2's cameras republished live into ROS 2.)*
+3. **Open `http://127.0.0.1:8090`** on PC 1 (or `http://<PC1_IP>:8090` from another machine) to monitor all 6 live feeds, clock skew, and press **`R`** for synchronized recording + automatic MCAP merge.
+
+---
+
+### Workflow C — macOS Host + Linux PC 2 + ROS 2 in Docker (Full Setup)
+
+On macOS, USB cameras run natively on the host while ROS 2 runs inside Docker and connects over unicast Zenoh TCP (`host.docker.internal:7447`).
+
+1. **macOS Terminal 1 — Controller + macOS Cameras + Web UI:**
+   ```bash
+   uv run cambridge ctl --config configs/macos_ros2_docker.yaml --with-local-agent mac_host --port 8090
+   ```
+2. **macOS Terminal 2 — ROS 2 Bridge in Docker:**
+   ```bash
+   # macOS (defaults to ROS 2 Jazzy; set ROS_DISTRO=humble to build Humble instead):
+   docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+
+   # On Linux (uses host networking):
+   docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
+
+   # Optional: test locally without Docker using the built-in synthetic ROS 2 runtime:
+   uv run cambridge ros2-bridge --config configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
+   ```
+3. **Linux Machine (`pc2`) — Remote Camera Agent (optional for 6-camera split):**
+   ```bash
+   uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/lablab.local:7447
+   ```
+4. **Verify live ROS 2 topics inside the Docker container:**
+   ```bash
+   # List bridged camera topics & check live Hz:
+   docker exec -it cambridge-ros2-bridge bash -c "source /opt/ros/jazzy/setup.bash && ros2 topic list && ros2 topic hz /cam/cam_left/compressed"
+
+   # Publish a test JointState topic (watch it turn green in the Web UI & appear in the recorded MCAP):
+   docker exec -it cambridge-ros2-bridge bash -c "source /opt/ros/jazzy/setup.bash && ros2 topic pub -r 10 /joint_states sensor_msgs/msg/JointState '{name: [j1], position: [0.5]}'"
+   ```
+5. **Record:** Open `http://127.0.0.1:8090` and press **`R`** to start/stop. On stop, all 6 cameras (`mac_host` + `pc2`) and ROS 2 topics (`ros2_bridge`) are automatically merged into:
+   ```text
+   recordings/<session_id>/<session_id>_merged.mcap
+   recordings/<session_id>/metadata.yaml
+   ```
+
+---
+
+### Workflow D — Terminal TUI Mode (SSH / Headless)
+
+Use the interactive **Textual TUI** alongside (or instead of) the Web UI:
 
 ```bash
-# PC 1 (embedded Zenoh router + Web UI + PC 1's 3 cameras):
-uv run cambridge ctl --config configs/distributed_2pc.yaml --with-local-agent pc1 --port 8090
-
-# PC 2 (connects over unicast TCP to PC 1, streams previews + records locally):
-uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/127.0.0.1:7447
-```
-
-### 3. macOS Host + ROS 2 in Docker (or Native Linux ROS 2)
-
-```bash
-# Terminal 1 (on macOS host — native camera capture + Zenoh router + Web UI):
-uv run cambridge ctl --config configs/macos_ros2_docker.yaml --with-local-agent mac_host --port 8090
-
-# Terminal 2 (ROS 2 Jazzy in Docker on macOS — bridges cameras into ROS 2 & records ROS 2 topics):
-docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
-
-# Or on Linux (host networking):
-docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
-
-# Or test locally without Docker using the synthetic ROS 2 runtime:
-uv run cambridge ros2-bridge --config configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
-```
-
-### 4. Terminal TUI Mode (SSH / Headless)
-
-```bash
-# Attach to any running CamBridge Web UI / controller (press R to start/stop, Q to quit):
+# Attach to a running `cambridge ctl` or `cambridge run` server (press R to record, Q to quit):
 uv run cambridge tui --url http://127.0.0.1:8090
 
-# Or run standalone cameras directly inside the TUI:
+# Or run standalone cameras directly inside the terminal without a browser:
 uv run cambridge tui --config configs/standalone_mock.yaml
 ```
 
-Every recorded and merged `.mcap` automatically writes a sibling ROS 2 `metadata.yaml`, so you can replay sessions directly with `ros2 bag play <session_dir>` or `ros2 bag play <file>.mcap`, or inspect them natively in Foxglove Studio. Add `calibration_file: configs/sample_calibration.yaml` to any camera to also record and publish synchronized `sensor_msgs/msg/CameraInfo`.
+---
+
+## 4. Inspecting, Replaying & Exporting Videos
+
+### Inspect an MCAP Recording (No ROS 2 Required)
+```bash
+uv run cambridge inspect recordings/<session_id>/<session_id>_merged.mcap
+```
+
+### Export a Composite Multi-Camera Grid + ROS 2 HUD `.mp4`
+Combines all camera streams into a synchronized grid video with decoded ROS 2 messages (`JointState`, `Imu`, `Twist`, `String`, etc.) rendered in a bottom-left HUD overlay:
+
+```bash
+# Saves <mcap_stem>.mp4 next to the MCAP file:
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap
+
+# Custom output path, tile size, grid columns, and FPS:
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap \
+  -o output.mp4 --tile-width 640 --tile-height 480 --cols 3 --fps 30
+```
+
+### Replay with `ros2 bag play`
+Every recorded and merged `.mcap` automatically writes a sibling ROS 2 `metadata.yaml`:
+
+```bash
+# Inside the macOS ROS 2 Docker container:
+docker exec -it cambridge-ros2-bridge bash -c \
+  "source /opt/ros/jazzy/setup.bash && ros2 bag play /workspace/recordings/<session_id>"
+
+# Native Linux ROS 2:
+ros2 bag play recordings/<session_id>
+# Or pass the file directly:
+ros2 bag play recordings/<session_id>/<session_id>_merged.mcap -s mcap
+```
+
+### Visual Inspection (Foxglove Studio / Rerun)
+Drag any `.mcap` file directly into **Foxglove Studio** or **Rerun** on macOS or Linux—all camera topics (`/cam/*/compressed`), calibrations (`/cam/*/camera_info`), and ROS 2 topics play back synchronized out of the box.
+
+### Manual MCAP Merge
+```bash
+uv run cambridge merge merged.mcap pc1.mcap pc2.mcap ros2_topics.mcap
+```
+
+---
+
+## 5. Clock Synchronization Across Machines (Chrony)
+
+CamBridge continuously probes inter-machine clock skew in the UI (Green `< 2 ms`, Yellow `2–10 ms`, Red `> 10 ms`). For sub-millisecond alignment between PC 1 and PC 2 on a LAN:
+
+- **Option 1 (Recommended) — Sync OS clocks with Chrony over wired Ethernet:**
+  - On **Linux (PC 1 or PC 2):** `sudo apt install chrony`
+  - Configure one machine as local NTP reference (`allow 192.168.0.0/16` and `local stratum 10` in `/etc/chrony/chrony.conf`), and point the other machine (`server <PC1_IP> iburst minpoll 2 maxpoll 4`) to it.
+  - Check sync status with `chronyc tracking`.
+- **Option 2 — Automatic Merge-Time Skew Compensation:**
+  - Set `transport.apply_clock_offset_on_merge: true` in your YAML config so `cambridge ctl` automatically shifts remote machine timestamps by the measured Zenoh RTT clock offset when merging MCAPs.
+
+---
+
+## 6. CLI Command Reference
+
+| Command | Description |
+| :--- | :--- |
+| `uv run cambridge devices [--include-mock] [--json]` | Discover connected cameras and persistent hardware IDs (`uniqueID` / `by-id` / `by-path`). |
+| `uv run cambridge init-config [-o cambridge.yaml] [--mock N]` | Auto-generate a starter YAML config from discovered cameras. |
+| `uv run cambridge run -c <cfg.yaml> [-p 8090] [--write-mp4]` | Run single-machine standalone capture + Web UI dashboard. |
+| `uv run cambridge record -c <cfg.yaml> [-d 10] [--write-mp4]` | Headless CLI synchronized recording. |
+| `uv run cambridge ctl -c <cfg.yaml> [-l pc1] [-p 8090]` | Run multi-PC Zenoh router + controller + Web UI (with optional local agent). |
+| `uv run cambridge agent -c <cfg.yaml> -m pc2 --connect tcp/<ip>:7447` | Run headless host camera agent connected to a central controller. |
+| `uv run cambridge ros2-bridge -c <cfg.yaml> --connect tcp/<ip>:7447` | Run ROS 2 `CompressedImage` bridge, topic monitor, and MCAP bag recorder. |
+| `uv run cambridge tui [--url http://127.0.0.1:8090 \| -c <cfg.yaml>]` | Launch interactive Textual TUI for terminal / SSH monitoring & recording. |
+| `uv run cambridge inspect <file.mcap>` | Show MCAP profile, duration, topics, schemas, and message counts. |
+| `uv run cambridge merge <out.mcap> <in1.mcap> <in2.mcap> ...` | Merge multiple MCAP files into one time-sorted ROS 2 MCAP + `metadata.yaml`. |
+| `uv run cambridge export-video <file.mcap> [-o out.mp4]` | Render all cameras into a grid `.mp4` with bottom-left ROS 2 message HUD. |
+
+---
+
+## 7. Development & Tests
+
+```bash
+uv run pytest -v
+uv run ruff check src tests
+```
