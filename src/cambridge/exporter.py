@@ -811,9 +811,8 @@ def _render_chunk_worker(job: _ChunkJob, progress_queue: Any = None) -> tuple[in
                 for topic in sorted_ros2:
                     msg_txt, msg_ts_ns = ros2_latest[topic]
                     if msg_ts_ns is not None:
-                        age_ms = (t_cur_ns - msg_ts_ns) / 1e6
                         ts_str = _fmt_utc_hms(msg_ts_ns)
-                        line = f"{topic} [{ts_str} | dt={age_ms:+.0f}ms]: {msg_txt}"
+                        line = f"{topic} [{ts_str}]: {msg_txt}"
                     else:
                         line = f"{topic}: {msg_txt}"
                     hud_lines.append((line, (226, 232, 240, 255)))
