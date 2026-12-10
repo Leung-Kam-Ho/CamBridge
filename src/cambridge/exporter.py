@@ -12,11 +12,13 @@ concatenating the H.264 packets without re-encoding.
 
 from __future__ import annotations
 
+import functools
 import io
 import logging
 import math
 import multiprocessing
 import os
+import re
 import shutil
 import struct
 import sys
@@ -47,31 +49,100 @@ _MAX_H264_HEIGHT = 2160
 _LOOKBACK_NS = 2_000_000_000  # Prime latest frames/ROS 2 state 2s before each chunk boundary
 
 
+_CDR_PRIMITIVES: dict[str, tuple[str, int]] = {
+    "bool": ("?", 1),
+    "byte": ("B", 1),
+    "char": ("B", 1),
+    "octet": ("B", 1),
+    "int8": ("b", 1),
+    "uint8": ("B", 1),
+    "int16": ("h", 2),
+    "uint16": ("H", 2),
+    "int32": ("i", 4),
+    "uint32": ("I", 4),
+    "int64": ("q", 8),
+    "uint64": ("Q", 8),
+    "float32": ("f", 4),
+    "float64": ("d", 8),
+}
+
+_STD_SCALAR_SCHEMAS: dict[str, str] = {
+    "std_msgs/Bool": "bool",
+    "std_msgs/Byte": "byte",
+    "std_msgs/Char": "char",
+    "std_msgs/Int8": "int8",
+    "std_msgs/Int16": "int16",
+    "std_msgs/Int32": "int32",
+    "std_msgs/Int64": "int64",
+    "std_msgs/UInt8": "uint8",
+    "std_msgs/UInt16": "uint16",
+    "std_msgs/UInt32": "uint32",
+    "std_msgs/UInt64": "uint64",
+    "std_msgs/Float32": "float32",
+    "std_msgs/Float64": "float64",
+}
+
+_STD_MULTIARRAY_SCHEMAS: dict[str, str] = {
+    "std_msgs/ByteMultiArray": "byte",
+    "std_msgs/Int8MultiArray": "int8",
+    "std_msgs/Int16MultiArray": "int16",
+    "std_msgs/Int32MultiArray": "int32",
+    "std_msgs/Int64MultiArray": "int64",
+    "std_msgs/UInt8MultiArray": "uint8",
+    "std_msgs/UInt16MultiArray": "uint16",
+    "std_msgs/UInt32MultiArray": "uint32",
+    "std_msgs/UInt64MultiArray": "uint64",
+    "std_msgs/Float32MultiArray": "float32",
+    "std_msgs/Float64MultiArray": "float64",
+}
+
+_TYPE_SPEC_RE = re.compile(r"^([A-Za-z0-9_/]+)(?:<=\d+)?(?:\[(<=)?(\d*)\])?$")
+_CONST_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+_SECTION_SEP_RE = re.compile(r"^={3,}\s*$")
+
+
 class _CDRReader:
-    """Minimal OMG CDR v1 little-endian reader for common ROS 2 messages."""
+    """Minimal OMG CDR v1 reader for standard and schema-described ROS 2 messages."""
 
     def __init__(self, raw: bytes) -> None:
-        if len(raw) < 4 or raw[:2] != b"\x00\x01":
+        if len(raw) < 4 or raw[:2] not in (b"\x00\x01", b"\x00\x00"):
             raise ValueError("Unsupported CDR header")
+        self._endian = "<" if raw[:2] == b"\x00\x01" else ">"
         self._buf = memoryview(raw)[4:]
         self._pos = 0
 
     def _align(self, n: int) -> None:
+        if n <= 1:
+            return
         rem = self._pos % n
         if rem:
             self._pos += n - rem
 
+    def read_primitive(self, type_name: str) -> Any:
+        fmt_ch, size = _CDR_PRIMITIVES[type_name]
+        self._align(size)
+        (v,) = struct.unpack_from(f"{self._endian}{fmt_ch}", self._buf, self._pos)
+        self._pos += size
+        return v
+
+    def read_primitive_fixed(self, type_name: str, count: int) -> list[Any]:
+        if count == 0:
+            return []
+        fmt_ch, size = _CDR_PRIMITIVES[type_name]
+        self._align(size)
+        vals = list(struct.unpack_from(f"{self._endian}{count}{fmt_ch}", self._buf, self._pos))
+        self._pos += size * count
+        return vals
+
+    def read_primitive_seq(self, type_name: str) -> list[Any]:
+        count = self.read_u32()
+        return self.read_primitive_fixed(type_name, count)
+
     def read_u32(self) -> int:
-        self._align(4)
-        (v,) = struct.unpack_from("<I", self._buf, self._pos)
-        self._pos += 4
-        return int(v)
+        return int(self.read_primitive("uint32"))
 
     def read_i32(self) -> int:
-        self._align(4)
-        (v,) = struct.unpack_from("<i", self._buf, self._pos)
-        self._pos += 4
-        return int(v)
+        return int(self.read_primitive("int32"))
 
     def read_string(self) -> str:
         length = self.read_u32()
@@ -92,19 +163,178 @@ class _CDRReader:
         return [self.read_string() for _ in range(count)]
 
     def read_f64_seq(self) -> list[float]:
-        count = self.read_u32()
-        if count == 0:
-            return []
-        self._align(8)
-        vals = list(struct.unpack_from(f"<{count}d", self._buf, self._pos))
-        self._pos += 8 * count
-        return vals
+        return [float(v) for v in self.read_primitive_seq("float64")]
 
     def read_f64_fixed(self, count: int) -> list[float]:
-        self._align(8)
-        vals = list(struct.unpack_from(f"<{count}d", self._buf, self._pos))
-        self._pos += 8 * count
-        return vals
+        return [float(v) for v in self.read_primitive_fixed("float64", count)]
+
+
+def _short_type_key(name: str) -> str:
+    """Normalize 'pkg/msg/Type' and 'pkg/Type' to 'pkg/Type'."""
+    parts = [p for p in name.strip().split("/") if p]
+    if len(parts) == 3 and parts[1] == "msg":
+        return f"{parts[0]}/{parts[2]}"
+    return "/".join(parts)
+
+
+def _strip_msg_comment(line: str) -> str:
+    in_quote: str | None = None
+    for i, ch in enumerate(line):
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+        elif ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
+def _fmt_float(val: float) -> str:
+    if not math.isfinite(val):
+        return str(val)
+    if val == 0.0:
+        return "0"
+    if 1e-3 <= abs(val) < 1e7:
+        return f"{val:.3f}".rstrip("0").rstrip(".")
+    return f"{val:.4g}"
+
+
+def _fmt_value(val: Any, max_items: int = 6) -> str:
+    if isinstance(val, bool):
+        return "True" if val else "False"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return _fmt_float(val)
+    if isinstance(val, str):
+        return val if len(val) <= 32 else val[:29] + "..."
+    if isinstance(val, list):
+        shown = [_fmt_value(x, max_items=3) for x in val[:max_items]]
+        if len(val) > max_items:
+            shown.append(f"...+{len(val) - max_items}")
+        return "[" + ",".join(shown) + "]"
+    if isinstance(val, dict):
+        parts = [f"{k}={_fmt_value(v, max_items=3)}" for k, v in val.items()]
+        return "{" + " ".join(parts) + "}"
+    return str(val)
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_ros2msg_schema(
+    schema_name: str, schema_data: bytes
+) -> tuple[str, dict[str, list[tuple[str, str, int, str]]]]:
+    """Parse an MCAP ros2msg schema blob into {type_key: [(base_type, kind, fixed_len, name)]}."""
+    root_key = _short_type_key(schema_name)
+    defs: dict[str, list[tuple[str, str, int, str]]] = {
+        "builtin_interfaces/Time": [
+            ("int32", "scalar", 0, "sec"),
+            ("uint32", "scalar", 0, "nanosec"),
+        ],
+        "builtin_interfaces/Duration": [
+            ("int32", "scalar", 0, "sec"),
+            ("uint32", "scalar", 0, "nanosec"),
+        ],
+        "std_msgs/Header": [
+            ("builtin_interfaces/Time", "scalar", 0, "stamp"),
+            ("string", "scalar", 0, "frame_id"),
+        ],
+    }
+
+    text = schema_data.decode("utf-8", errors="replace")
+    blocks: list[list[str]] = [[]]
+    for raw_line in text.splitlines():
+        if _SECTION_SEP_RE.match(raw_line.strip()):
+            blocks.append([])
+        else:
+            blocks[-1].append(raw_line)
+
+    for idx, lines in enumerate(blocks):
+        current_key = root_key if idx == 0 else ""
+        fields: list[tuple[str, str, int, str]] = []
+        for raw_line in lines:
+            stripped = _strip_msg_comment(raw_line).strip()
+            if not stripped:
+                continue
+            if idx > 0 and not current_key and stripped.startswith("MSG:"):
+                current_key = _short_type_key(stripped[4:].strip())
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) < 2:
+                continue
+            type_spec, rest = parts[0], parts[1].strip()
+            if _CONST_ASSIGN_RE.match(rest):
+                continue
+            field_name = rest.split()[0]
+            m = _TYPE_SPEC_RE.match(type_spec)
+            if not m:
+                continue
+            raw_base, bounded_seq, arr_len = m.group(1), m.group(2), m.group(3)
+            if arr_len is None:
+                kind, fixed_len = "scalar", 0
+            elif bounded_seq or arr_len == "":
+                kind, fixed_len = "seq", 0
+            else:
+                kind, fixed_len = "fixed", int(arr_len)
+
+            current_pkg = current_key.split("/")[0] if "/" in current_key else ""
+            if raw_base in _CDR_PRIMITIVES or raw_base == "string":
+                base_type = raw_base
+            elif raw_base == "Header":
+                base_type = "std_msgs/Header"
+            elif raw_base == "time":
+                base_type = "builtin_interfaces/Time"
+            elif raw_base == "duration":
+                base_type = "builtin_interfaces/Duration"
+            elif "/" in raw_base:
+                base_type = _short_type_key(raw_base)
+            else:
+                base_type = f"{current_pkg}/{raw_base}" if current_pkg else raw_base
+            fields.append((base_type, kind, fixed_len, field_name))
+
+        if current_key:
+            defs[current_key] = fields
+
+    return root_key, defs
+
+
+def _read_schema_type(
+    r: _CDRReader,
+    type_key: str,
+    defs: dict[str, list[tuple[str, str, int, str]]],
+    depth: int = 0,
+) -> dict[str, Any]:
+    if depth > 8 or type_key not in defs:
+        raise ValueError(f"Unknown or overly nested ROS 2 type: {type_key}")
+    result: dict[str, Any] = {}
+    for base_type, kind, fixed_len, field_name in defs[type_key]:
+        if base_type in _CDR_PRIMITIVES:
+            if kind == "scalar":
+                result[field_name] = r.read_primitive(base_type)
+            elif kind == "seq":
+                result[field_name] = r.read_primitive_seq(base_type)
+            else:
+                result[field_name] = r.read_primitive_fixed(base_type, fixed_len)
+        elif base_type == "string":
+            if kind == "scalar":
+                result[field_name] = r.read_string()
+            elif kind == "seq":
+                result[field_name] = r.read_string_seq()
+            else:
+                result[field_name] = [r.read_string() for _ in range(fixed_len)]
+        else:
+            if kind == "scalar":
+                result[field_name] = _read_schema_type(r, base_type, defs, depth + 1)
+            elif kind == "seq":
+                count = r.read_u32()
+                result[field_name] = [
+                    _read_schema_type(r, base_type, defs, depth + 1) for _ in range(count)
+                ]
+            else:
+                result[field_name] = [
+                    _read_schema_type(r, base_type, defs, depth + 1) for _ in range(fixed_len)
+                ]
+    return result
 
 
 def _fmt_utc_full(wall_ns: int) -> str:
@@ -118,12 +348,21 @@ def _fmt_utc_hms(wall_ns: int) -> str:
 
 
 def format_ros2_message(
-    schema_name: str, data: bytes, msg_count: int
+    schema_name: str,
+    data: bytes,
+    msg_count: int,
+    schema_data: bytes = b"",
+    schema_encoding: str = "",
 ) -> tuple[str, int | None]:
-    """Decode common ROS 2 CDR message types into (human_text, header_stamp_ns_or_None)."""
+    """Decode ROS 2 CDR messages into (human_text, header_stamp_ns_or_None).
+
+    Supports common standard/robotics types directly and falls back to generic
+    ros2msg schema-driven CDR decoding when MCAP `schema_data` is provided.
+    """
+    norm = _short_type_key(schema_name)
     try:
         r = _CDRReader(data)
-        if schema_name == "sensor_msgs/msg/JointState":
+        if norm == "sensor_msgs/JointState":
             sec, nsec, _fid = r.read_header()
             hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
             names = r.read_string_seq()
@@ -146,7 +385,7 @@ def format_ros2_message(
                 parts.append(f"...+{n - 8} more")
             return ("  ".join(parts) if parts else f"empty JointState (#{msg_count})"), hdr_ns
 
-        if schema_name == "sensor_msgs/msg/Imu":
+        if norm == "sensor_msgs/Imu":
             sec, nsec, _fid = r.read_header()
             hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
             q = r.read_f64_fixed(4)
@@ -161,7 +400,7 @@ def format_ros2_message(
             )
             return text, hdr_ns
 
-        if schema_name == "geometry_msgs/msg/Twist":
+        if norm == "geometry_msgs/Twist":
             lin = r.read_f64_fixed(3)
             ang = r.read_f64_fixed(3)
             text = (
@@ -170,7 +409,7 @@ def format_ros2_message(
             )
             return text, None
 
-        if schema_name == "geometry_msgs/msg/TwistStamped":
+        if norm == "geometry_msgs/TwistStamped":
             sec, nsec, _fid = r.read_header()
             hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
             lin = r.read_f64_fixed(3)
@@ -181,9 +420,80 @@ def format_ros2_message(
             )
             return text, hdr_ns
 
-        if schema_name == "std_msgs/msg/String":
+        if norm in ("geometry_msgs/Point", "geometry_msgs/Vector3"):
+            v = r.read_f64_fixed(3)
+            return f"({v[0]:+.3f}, {v[1]:+.3f}, {v[2]:+.3f})", None
+
+        if norm in ("geometry_msgs/PointStamped", "geometry_msgs/Vector3Stamped"):
+            sec, nsec, _fid = r.read_header()
+            hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
+            v = r.read_f64_fixed(3)
+            return f"({v[0]:+.3f}, {v[1]:+.3f}, {v[2]:+.3f})", hdr_ns
+
+        if norm == "geometry_msgs/Pose":
+            p = r.read_f64_fixed(3)
+            q = r.read_f64_fixed(4)
+            return (
+                f"pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f}) "
+                f"q=({q[0]:+.2f},{q[1]:+.2f},{q[2]:+.2f},{q[3]:+.2f})"
+            ), None
+
+        if norm == "geometry_msgs/PoseStamped":
+            sec, nsec, _fid = r.read_header()
+            hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
+            p = r.read_f64_fixed(3)
+            q = r.read_f64_fixed(4)
+            return (
+                f"pos=({p[0]:+.2f},{p[1]:+.2f},{p[2]:+.2f}) "
+                f"q=({q[0]:+.2f},{q[1]:+.2f},{q[2]:+.2f},{q[3]:+.2f})"
+            ), hdr_ns
+
+        if norm == "std_msgs/String":
             txt = r.read_string()
             return (txt if len(txt) <= 90 else txt[:87] + "..."), None
+
+        if norm == "std_msgs/Empty":
+            return f"Empty (#{msg_count})", None
+
+        if norm == "std_msgs/Header":
+            sec, nsec, fid = r.read_header()
+            hdr_ns = (sec * 1_000_000_000 + nsec) if (sec > 0 or nsec > 0) else None
+            return f"frame={fid or '-'}", hdr_ns
+
+        if norm in _STD_SCALAR_SCHEMAS:
+            val = r.read_primitive(_STD_SCALAR_SCHEMAS[norm])
+            return _fmt_value(val), None
+
+        if norm in _STD_MULTIARRAY_SCHEMAS:
+            dim_count = r.read_u32()
+            for _ in range(dim_count):
+                _ = r.read_string()
+                _ = r.read_u32()
+                _ = r.read_u32()
+            _ = r.read_u32()  # data_offset
+            vals = r.read_primitive_seq(_STD_MULTIARRAY_SCHEMAS[norm])
+            return _fmt_value(vals, max_items=8), None
+
+        if schema_data and schema_encoding in ("", "ros2msg"):
+            root_key, defs = _parse_ros2msg_schema(schema_name, schema_data)
+            if defs.get(root_key):
+                decoded = _read_schema_type(r, root_key, defs)
+                hdr_ns: int | None = None
+                hdr_obj = decoded.get("header")
+                if isinstance(hdr_obj, dict) and isinstance(hdr_obj.get("stamp"), dict):
+                    sec = int(hdr_obj["stamp"].get("sec", 0))
+                    nsec = int(hdr_obj["stamp"].get("nanosec", 0))
+                    if sec > 0 or nsec > 0:
+                        hdr_ns = sec * 1_000_000_000 + nsec
+                items = [(k, v) for k, v in decoded.items() if k != "header"]
+                if len(items) == 1 and items[0][0] == "data":
+                    text = _fmt_value(items[0][1], max_items=8)
+                else:
+                    text = "  ".join(f"{k}={_fmt_value(v)}" for k, v in items)
+                if len(text) > 120:
+                    text = text[:117] + "..."
+                if text:
+                    return text, hdr_ns
 
     except Exception:
         pass
@@ -436,6 +746,8 @@ def _render_chunk_worker(job: _ChunkJob, progress_queue: Any = None) -> tuple[in
                 while pending is not None and pending[2].log_time <= t_cur_ns:
                     schema, channel, msg = pending
                     sname = schema.name if schema is not None else ""
+                    sdata = schema.data if schema is not None else b""
+                    senc = schema.encoding if schema is not None else ""
                     topic = channel.topic
                     if sname == ROS2_COMPRESSED_IMAGE_SCHEMA_NAME:
                         try:
@@ -447,7 +759,13 @@ def _render_chunk_worker(job: _ChunkJob, progress_queue: Any = None) -> tuple[in
                             pass
                     elif topic in job.ros2_topics:
                         ros2_counts[topic] = ros2_counts.get(topic, 0) + 1
-                        txt, hdr_ns = format_ros2_message(sname, msg.data, ros2_counts[topic])
+                        txt, hdr_ns = format_ros2_message(
+                            sname,
+                            msg.data,
+                            ros2_counts[topic],
+                            schema_data=sdata,
+                            schema_encoding=senc,
+                        )
                         msg_ts_ns = hdr_ns if hdr_ns is not None else int(msg.log_time)
                         ros2_latest[topic] = (txt, msg_ts_ns)
                     pending = next(msg_iter, None)

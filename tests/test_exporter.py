@@ -242,3 +242,76 @@ def test_parallel_multi_worker_export_and_concat(tmp_path: Path) -> None:
         decoded_frames = list(container.decode(video=0))
         assert len(decoded_frames) == res["frames_encoded"]
         assert len(decoded_frames) >= 58
+
+
+def test_format_std_msgs_scalars_and_arrays() -> None:
+    hdr = b"\x00\x01\x00\x00"
+    assert format_ros2_message("std_msgs/msg/Int64", hdr + struct.pack("<q", 42), 9) == ("42", None)
+    assert format_ros2_message(
+        "std_msgs/msg/Int64", hdr + struct.pack("<q", -9876543210), 10
+    ) == ("-9876543210", None)
+    assert format_ros2_message("std_msgs/msg/Int32", hdr + struct.pack("<i", -7), 1) == ("-7", None)
+    assert format_ros2_message("std_msgs/msg/UInt16", hdr + struct.pack("<H", 65000), 1) == (
+        "65000",
+        None,
+    )
+    assert format_ros2_message("std_msgs/msg/Bool", hdr + struct.pack("<?", True), 1) == (
+        "True",
+        None,
+    )
+    assert format_ros2_message("std_msgs/msg/Float64", hdr + struct.pack("<d", 3.14159), 1) == (
+        "3.142",
+        None,
+    )
+
+    # Int64MultiArray: dim=[] (u32 0), data_offset=0 (u32 0), data=[10, 20, 30]
+    arr_payload = (
+        hdr + struct.pack("<III", 0, 0, 3) + b"\x00\x00\x00\x00" + struct.pack("<3q", 10, 20, 30)
+    )
+    assert format_ros2_message("std_msgs/msg/Int64MultiArray", arr_payload, 1) == (
+        "[10,20,30]",
+        None,
+    )
+
+
+def test_format_custom_ros2msg_schema_cdr() -> None:
+    schema = (
+        b"# Robot status message\n"
+        b"uint8 MODE_AUTO=1\n"
+        b"int64[] servo [1500,1500]\n"
+        b"string relay \"00000000\"\n"
+        b"float64 roll_angle 0.0\n"
+        b"int64 lazer 0\n"
+        b"bool connected false\n"
+    )
+    buf = bytearray()
+    # int64[] servo = [1500, 1520]
+    buf.extend(struct.pack("<I", 2))
+    buf.extend(b"\x00\x00\x00\x00")  # align 8
+    buf.extend(struct.pack("<2q", 1500, 1520))
+    # string relay = "1010"
+    relay_b = b"1010\x00"
+    buf.extend(struct.pack("<I", len(relay_b)))
+    buf.extend(relay_b)
+    # float64 roll_angle = 12.5
+    while len(buf) % 8:
+        buf.append(0)
+    buf.extend(struct.pack("<d", 12.5))
+    # int64 lazer = 88
+    buf.extend(struct.pack("<q", 88))
+    # bool connected = True
+    buf.extend(struct.pack("<?", True))
+
+    txt, hdr_ns = format_ros2_message(
+        "custom_interfaces/msg/RobotStatus",
+        b"\x00\x01\x00\x00" + bytes(buf),
+        5,
+        schema_data=schema,
+        schema_encoding="ros2msg",
+    )
+    assert hdr_ns is None
+    assert "servo=[1500,1520]" in txt
+    assert "relay=1010" in txt
+    assert "roll_angle=12.5" in txt
+    assert "lazer=88" in txt
+    assert "connected=True" in txt
