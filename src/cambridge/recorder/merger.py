@@ -75,7 +75,14 @@ def expand_mcap_inputs(
 
     for raw in inputs:
         p = Path(raw)
-        candidates = sorted(p.rglob("*.mcap"), key=lambda x: str(x)) if p.is_dir() else [p]
+        if p.is_dir():
+            candidates = [
+                c
+                for c in sorted(p.rglob("*.mcap"), key=lambda x: str(x))
+                if not c.name.startswith(".")
+            ]
+        else:
+            candidates = [p]
         for c in candidates:
             resolved = c.resolve()
             if exclude_resolved is not None and resolved == exclude_resolved:
