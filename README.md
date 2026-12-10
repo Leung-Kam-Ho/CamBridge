@@ -177,6 +177,63 @@ On macOS, USB cameras run natively on the host while ROS 2 runs inside Docker an
    recordings/<session_id>/metadata.yaml
    ```
 
+#### Connecting to an Existing ROS 2 Docker Stack (Selective Topics)
+
+If your main robot stack runs in its own Docker Compose project (for example, `clp-inspection-robot-ros2` using `rmw_fastrtps_cpp`), CamBridge's `ros2-bridge` container can join that stack's Docker network and listen to/record **only** the specific topics you list:
+
+1. **Find the robot stack's Docker network name** (default Compose networks are `<project>_default`):
+   ```bash
+   docker network ls
+   # Example output: clp-inspection-robot-ros2_default
+   ```
+
+2. **Create a Compose override** (e.g., `docker/docker-compose.external-ros2.yml`) that attaches `ros2-bridge` to that external network and matches the robot stack's `ROS_DOMAIN_ID` and `RMW_IMPLEMENTATION`:
+   ```yaml
+   services:
+     ros2-bridge:
+       environment:
+         ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+         RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+         # Optional: avoids Fast DDS /dev/shm issues across separate containers
+         FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+       networks:
+         - external_ros2
+
+   networks:
+     external_ros2:
+       external: true
+       name: clp-inspection-robot-ros2_default
+   ```
+
+3. **List only the topics you want** under `ros2.topics` in your CamBridge YAML config (e.g., `configs/macos_ros2_docker_clp.yaml`):
+   ```yaml
+   ros2:
+     enabled: true
+     bridge_id: ros2_bridge
+     domain_id: 0
+     qos_best_effort: true
+     record_bridged_cameras: false
+     storage_dir: ./recordings
+     topics:
+       - /your/topic_1
+       - /your/topic_2
+   ```
+   CamBridge only subscribes to and runs `ros2 bag record -s mcap` on those listed topics; all other robot topics are ignored.
+
+4. **Start CamBridge's ROS 2 bridge with the override:**
+   ```bash
+   CAMBRIDGE_CONFIG=/workspace/configs/macos_ros2_docker_clp.yaml \
+     docker compose \
+       -f docker/docker-compose.yml \
+       -f docker/docker-compose.macos.yml \
+       -f docker/docker-compose.external-ros2.yml \
+       up --build
+   ```
+
+> **Custom ROS 2 Message Packages (e.g., `custom_interfaces`):**
+> - Topics using standard ROS 2 types (`std_msgs`, `sensor_msgs`, `geometry_msgs`, `tf2_msgs`, etc.) work out of the box.
+> - If any selected topic uses a custom message package, both live Hz monitoring (`create_generic_subscription`) and `ros2 bag record -s mcap` require that package's compiled type-support libraries inside the CamBridge container—either mount/copy the compiled `install/` workspace and `source` its `setup.bash` in `docker/entrypoint.sh`, or build CamBridge's bridge image `FROM` your robot's ROS 2 image.
+
 ---
 
 ### Workflow D — Terminal TUI Mode (SSH / Headless)

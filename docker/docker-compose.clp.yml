@@ -1,0 +1,14 @@
+services:
+  ros2-bridge:
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      # Optional: avoids Fast DDS /dev/shm warnings across separate containers
+      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+    networks:
+      - clp_ros2
+
+networks:
+  clp_ros2:
+    external: true
+    name: clp-inspection-robot-ros2_default
