@@ -209,6 +209,60 @@ def _build_delegate_class() -> type[Any]:
 _DELEGATE_CLS: type[Any] | None = None
 
 
+def _select_frame_duration(fmt: Any, target_fps: float, CoreMedia: Any) -> Any | None:
+    """Select an exact CMTime frame duration within fmt's supported AVFrameRateRanges.
+
+    AVFoundation validates setActiveVideoMinFrameDuration:/MaxFrameDuration: using
+    exact CMTime comparison against the active format's AVFrameRateRange bounds.
+    Many UVC cameras expose discrete durations such as 1000000/30000030 (30.00003 fps)
+    or NTSC ratios like 1001/30000 (29.97 fps), where integer-rounded CMTimeMake(1, 30)
+    lies outside the supported range and raises NSInvalidArgumentException.
+    """
+    ranges = list(fmt.videoSupportedFrameRateRanges() or [])
+    if not ranges:
+        return None
+
+    best_rng = None
+    best_dist = float("inf")
+    for rng in ranges:
+        min_fps = float(rng.minFrameRate())
+        max_fps = float(rng.maxFrameRate())
+        if min_fps <= target_fps <= max_fps:
+            best_rng = rng
+            break
+        dist = min(abs(target_fps - min_fps), abs(target_fps - max_fps))
+        if dist < best_dist:
+            best_dist = dist
+            best_rng = rng
+
+    if best_rng is None:
+        return None
+
+    min_dur = best_rng.minFrameDuration()
+    max_dur = best_rng.maxFrameDuration()
+    if CoreMedia.CMTimeCompare(min_dur, max_dur) == 0:
+        return min_dur
+
+    min_fps = float(best_rng.minFrameRate())
+    max_fps = float(best_rng.maxFrameRate())
+    if target_fps >= max_fps:
+        return min_dur
+    if target_fps <= min_fps or target_fps <= 0:
+        return max_dur
+
+    rounded = int(round(target_fps))
+    if abs(target_fps - rounded) < 1e-6:
+        cand = CoreMedia.CMTimeMake(1, max(1, rounded))
+    else:
+        cand = CoreMedia.CMTimeMakeWithSeconds(1.0 / target_fps, 1_000_000)
+
+    if CoreMedia.CMTimeCompare(cand, min_dur) < 0:
+        return min_dur
+    if CoreMedia.CMTimeCompare(cand, max_dur) > 0:
+        return max_dur
+    return cand
+
+
 def _get_delegate_class() -> type[Any]:
     global _DELEGATE_CLS
     if _DELEGATE_CLS is None:
@@ -331,18 +385,17 @@ class AVFoundationCameraBackend(CameraBackend):
             try:
                 if best_fmt is not None:
                     device.setActiveFormat_(best_fmt)
-                    # Clamp requested FPS to the active format's supported range
-                    clamped_fps = self.config.fps
-                    for rng in best_fmt.videoSupportedFrameRateRanges() or []:
-                        if rng.minFrameRate() <= clamped_fps <= rng.maxFrameRate():
-                            break
-                        clamped_fps = max(
-                            float(rng.minFrameRate()),
-                            min(float(rng.maxFrameRate()), clamped_fps),
-                        )
-                    frame_dur = CoreMedia.CMTimeMake(1, max(1, int(round(clamped_fps))))
-                    device.setActiveVideoMinFrameDuration_(frame_dur)
-                    device.setActiveVideoMaxFrameDuration_(frame_dur)
+                    frame_dur = _select_frame_duration(best_fmt, float(self.config.fps), CoreMedia)
+                    if frame_dur is not None:
+                        try:
+                            device.setActiveVideoMinFrameDuration_(frame_dur)
+                            device.setActiveVideoMaxFrameDuration_(frame_dur)
+                        except ValueError as exc:
+                            logger.warning(
+                                "Could not set frame duration on %s (%s); using format default.",
+                                self.config.id,
+                                exc,
+                            )
             finally:
                 device.unlockForConfiguration()
         else:
