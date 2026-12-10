@@ -358,6 +358,12 @@ def merge(
         ..., help="Input .mcap file(s) or folder(s) containing .mcap segments."
     ),
     compression: str = typer.Option("none", "--compression", help="none, lz4, or zstd"),
+    workers: int | None = typer.Option(
+        None,
+        "--workers",
+        "-w",
+        help="Parallel worker processes (default: auto up to 8 CPU cores; 1 for single-process).",
+    ),
 ) -> None:
     """Merge multiple MCAP files (or all .mcap files in folder(s), sorted by name)."""
     resolved_inputs = expand_mcap_inputs(list(inputs), exclude=output)
@@ -387,10 +393,12 @@ def merge(
             resolved_inputs,
             output,
             compression=compression,
+            workers=workers,
             on_progress=_on_merge_progress,
         )
     console.print(
-        f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']}"
+        f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']} "
+        f"(workers={summary['workers']})"
     )
     for topic, count in summary["topic_counts"].items():
         console.print(f"  {topic}: {count} messages")

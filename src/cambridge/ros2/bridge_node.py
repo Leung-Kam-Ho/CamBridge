@@ -117,8 +117,9 @@ class RclpyROS2Runtime(ROS2Runtime):
         self._cam_info_pubs: dict[str, Any] = {}
         self._generic_subs: dict[str, Any] = {}
         self._topic_types: dict[str, str] = {}
+        self._warned_unresolvable: set[tuple[str, str]] = set()
         self._topic_times: dict[str, deque[int]] = {
-            t: deque(maxlen=200) for t in self._monitored_topics
+            t: deque(maxlen=500) for t in self._monitored_topics
         }
         self._topic_counts: dict[str, int] = {t: 0 for t in self._monitored_topics}
         self._lock = threading.Lock()
@@ -169,46 +170,107 @@ class RclpyROS2Runtime(ROS2Runtime):
                 last_graph_scan = now
                 self._refresh_generic_subscriptions()
 
+    @staticmethod
+    def _normalize_topic(topic: str) -> str:
+        return topic if topic.startswith("/") else f"/{topic}"
+
+    @staticmethod
+    def _resolve_message_class(msg_type: str) -> Any | None:
+        try:
+            from rosidl_runtime_py.utilities import get_message
+
+            return get_message(msg_type)
+        except Exception:
+            return None
+
     def _refresh_generic_subscriptions(self) -> None:
         if self._node is None or not self._monitored_topics:
             return
-        from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
         try:
             graph = dict(self._node.get_topic_names_and_types())
         except Exception:
             return
 
+        # BEST_EFFORT + VOLATILE is RxO-compatible with both RELIABLE and BEST_EFFORT
+        # publishers (and both VOLATILE and TRANSIENT_LOCAL durability) across hosts.
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
             history=HistoryPolicy.KEEP_LAST,
             depth=10,
         )
         for topic in self._monitored_topics:
-            types = graph.get(topic)
+            norm_topic = self._normalize_topic(topic)
+            types = graph.get(norm_topic) or graph.get(topic)
             if not types:
                 continue
             msg_type = types[0]
+            prev_type = self._topic_types.get(topic)
             self._topic_types[topic] = msg_type
-            if topic not in self._generic_subs and hasattr(
-                self._node, "create_generic_subscription"
-            ):
+
+            # Recreate subscription if the publisher's message type changed.
+            if topic in self._generic_subs and prev_type == msg_type:
+                continue
+            if topic in self._generic_subs:
+                old_sub = self._generic_subs.pop(topic)
+                try:
+                    self._node.destroy_subscription(old_sub)
+                except Exception:
+                    pass
+
+            cb = lambda _msg, t=topic: self._on_monitored_msg(t)  # noqa: E731
+            msg_cls = self._resolve_message_class(msg_type)
+            if msg_cls is not None:
+                try:
+                    self._generic_subs[topic] = self._node.create_subscription(
+                        msg_cls,
+                        norm_topic,
+                        cb,
+                        qos,
+                        raw=True,
+                    )
+                    logger.info(
+                        "Subscribed (raw) to ROS 2 topic %s (%s) for Hz monitoring",
+                        norm_topic,
+                        msg_type,
+                    )
+                    continue
+                except Exception:
+                    logger.exception(
+                        "Failed creating raw subscription for %s (%s)", norm_topic, msg_type
+                    )
+
+            # Fallback if a future rclpy exposes create_generic_subscription
+            if hasattr(self._node, "create_generic_subscription"):
                 try:
                     self._generic_subs[topic] = self._node.create_generic_subscription(
-                        topic,
+                        norm_topic,
                         msg_type,
-                        lambda _msg, t=topic: self._on_monitored_msg(t),
+                        cb,
                         qos,
                     )
+                    continue
                 except Exception:
                     logger.debug(
-                        "Could not create generic subscription for %s (%s)", topic, msg_type
+                        "Could not create generic subscription for %s (%s)", norm_topic, msg_type
                     )
+
+            warn_key = (topic, msg_type)
+            if warn_key not in self._warned_unresolvable:
+                self._warned_unresolvable.add(warn_key)
+                logger.warning(
+                    "Cannot measure Hz for ROS 2 topic %s (%s): Python message package "
+                    "not installed in ROS 2 bridge environment",
+                    norm_topic,
+                    msg_type,
+                )
 
     def _on_monitored_msg(self, topic: str) -> None:
         now_ns = time.monotonic_ns()
         with self._lock:
-            self._topic_times.setdefault(topic, deque(maxlen=200)).append(now_ns)
+            self._topic_times.setdefault(topic, deque(maxlen=500)).append(now_ns)
             self._topic_counts[topic] = self._topic_counts.get(topic, 0) + 1
 
     def publish_compressed_image(self, frame: CapturedFrame) -> None:
@@ -275,7 +337,7 @@ class RclpyROS2Runtime(ROS2Runtime):
 
     def get_topic_statuses(self) -> list[ROS2TopicStatus]:
         now_ns = time.monotonic_ns()
-        window_ns = 2_000_000_000
+        window_ns = 5_000_000_000
         graph: dict[str, list[str]] = {}
         if self._node is not None:
             try:
@@ -285,23 +347,31 @@ class RclpyROS2Runtime(ROS2Runtime):
 
         results: list[ROS2TopicStatus] = []
         for topic in self._monitored_topics:
+            norm_topic = self._normalize_topic(topic)
             pubs = 0
             if self._node is not None:
                 try:
-                    pubs = int(self._node.count_publishers(topic))
+                    pubs = int(self._node.count_publishers(norm_topic))
                 except Exception:
                     pubs = 0
-            msg_type = (graph.get(topic) or [self._topic_types.get(topic, "")])[0]
+            msg_type = (
+                graph.get(norm_topic)
+                or graph.get(topic)
+                or [self._topic_types.get(topic, "")]
+            )[0]
             with self._lock:
-                times = self._topic_times.setdefault(topic, deque(maxlen=200))
+                times = self._topic_times.setdefault(topic, deque(maxlen=500))
                 while times and now_ns - times[0] > window_ns:
                     times.popleft()
                 hz = 0.0
                 if len(times) >= 2:
-                    span_s = (times[-1] - times[0]) / 1e9
-                    if span_s > 0.05:
-                        hz = (len(times) - 1) / span_s
-                elif len(times) == 1 and now_ns - times[0] < 1_000_000_000:
+                    span_ns = times[-1] - times[0]
+                    age_ns = now_ns - times[-1]
+                    avg_period_ns = span_ns / (len(times) - 1)
+                    stale_limit_ns = min(window_ns, max(2_000_000_000, int(2.5 * avg_period_ns)))
+                    if span_ns > 50_000_000 and age_ns <= stale_limit_ns:
+                        hz = (len(times) - 1) / (span_ns / 1e9)
+                elif len(times) == 1 and now_ns - times[0] < 2_000_000_000:
                     hz = 1.0
                 seen = self._topic_counts.get(topic, 0)
 

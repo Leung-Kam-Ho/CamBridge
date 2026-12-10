@@ -624,20 +624,40 @@ class MultiHostOrchestrator:
                 }
                 for t in self.config.ros2.topics
             ]
-            ros2_bridged_cameras: list[str] = []
+            ros2_bridged_cameras_set: set[str] = set()
             ros2_bridged_frames = 0
+            merged_ros2_topics: dict[str, dict[str, object]] = {}
             for mid, rec in self._machines.items():
                 online = (
                     rec.last_seen_mono > 0
                     and (now_mono - rec.last_seen_mono) <= _OFFLINE_TIMEOUT_S
                 )
                 if rec.role == "ros2" and online:
-                    ros2_connected = True
-                    ros2_bridge_id = mid
-                    ros2_topics_live = list(rec.ros2_topics)
-                    ros2_bridged_cameras = list(rec.bridged_cameras)
-                    ros2_bridged_frames = rec.bridged_frames
-                    break
+                    if not ros2_connected:
+                        ros2_connected = True
+                        ros2_bridge_id = mid
+                    ros2_bridged_cameras_set.update(rec.bridged_cameras)
+                    ros2_bridged_frames += rec.bridged_frames
+                    for item in rec.ros2_topics:
+                        if not isinstance(item, dict):
+                            continue
+                        t_name = str(item.get("topic", ""))
+                        if not t_name:
+                            continue
+                        prev = merged_ros2_topics.get(t_name)
+                        if prev is None or (
+                            float(item.get("hz", 0.0)),
+                            int(item.get("publishers", 0)),
+                            int(item.get("messages_seen", 0)),
+                        ) > (
+                            float(prev.get("hz", 0.0)),
+                            int(prev.get("publishers", 0)),
+                            int(prev.get("messages_seen", 0)),
+                        ):
+                            merged_ros2_topics[t_name] = dict(item)
+            if ros2_connected:
+                ros2_topics_live = list(merged_ros2_topics.values())
+            ros2_bridged_cameras = sorted(ros2_bridged_cameras_set)
 
             active = self._active_session_id is not None
             elapsed_s = (

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import av
 import pytest
-from mcap.reader import make_reader
+from mcap.reader import NonSeekingReader, SeekingReader, make_reader
+from mcap.writer import CompressionType, Writer
 
 from cambridge.config import RecordingConfig, default_mock_config
 from cambridge.controller import LocalAgent
@@ -240,3 +241,228 @@ def test_rolling_autosave_segments_readable_mid_recording(tmp_path: Path) -> Non
     assert len(discovered) == len(summary.mcap_paths)
     merged_res = merge_mcap_files(discovered, combined)
     assert merged_res["total_messages"] == summary.frames_written
+
+
+def _read_all_messages_strict(
+    mcap_path: Path,
+) -> list[tuple[str, str | None, int, int, int, bytes]]:
+    """Read every message via both SeekingReader and NonSeekingReader with CRC validation."""
+    with mcap_path.open("rb") as f:
+        s_reader = SeekingReader(f, validate_crcs=True)
+        seeking_msgs = [
+            (
+                ch.topic,
+                schema.name if schema is not None else None,
+                msg.log_time,
+                msg.publish_time,
+                msg.sequence,
+                msg.data,
+            )
+            for schema, ch, msg in s_reader.iter_messages()
+        ]
+    with mcap_path.open("rb") as f:
+        ns_reader = NonSeekingReader(f, validate_crcs=True)
+        non_seeking_msgs = [
+            (
+                ch.topic,
+                schema.name if schema is not None else None,
+                msg.log_time,
+                msg.publish_time,
+                msg.sequence,
+                msg.data,
+            )
+            for schema, ch, msg in ns_reader.iter_messages()
+        ]
+    assert seeking_msgs == non_seeking_msgs
+    return seeking_msgs
+
+
+@pytest.mark.parametrize("compression", ["none", "lz4", "zstd"])
+def test_parallel_merge_matches_single_process_exactly(
+    tmp_path: Path, compression: str
+) -> None:
+    """Parallel time-sliced merge matches single-process in message content & indexes."""
+    base_ns = 1_735_100_000_000_000_000
+    mcap1 = tmp_path / "host_a.mcap"
+    mcap2 = tmp_path / "host_b.mcap"
+    mcap3 = tmp_path / "ros2_extra.mcap"
+
+    # Write 3 overlapping MCAP files with multiple chunks, schemas, and a schemaless topic.
+    w1 = McapCameraWriter(mcap1, compression="none")
+    for i in range(60):
+        # Include a 5-second gap midway to test unbalanced timeline splitting
+        gap = 5_000_000_000 if i >= 30 else 0
+        w1.write_frame(
+            CapturedFrame(
+                camera_id="cam_a",
+                machine_id="host_a",
+                seq=i,
+                wall_ns=base_ns + gap + i * 20_000_000,
+                mono_ns=i * 20_000_000,
+                hw_pts_ns=None,
+                width=640,
+                height=480,
+                codec="jpeg",
+                data=b"\xff\xd8" + (f"a{i:04d}".encode() * 400) + b"\xff\xd9",
+                frame_id="cam_a_frame",
+                topic="/cam/a/compressed",
+            )
+        )
+    w1.close()
+
+    w2 = McapCameraWriter(mcap2, compression="zstd")
+    for i in range(60):
+        gap = 5_000_000_000 if i >= 30 else 0
+        # Offset by +15ms so we can test negative time_offsets_ns correction
+        w2.write_frame(
+            CapturedFrame(
+                camera_id="cam_b",
+                machine_id="host_b",
+                seq=i,
+                wall_ns=base_ns + gap + i * 20_000_000 + 25_000_000,
+                mono_ns=i * 20_000_000,
+                hw_pts_ns=None,
+                width=640,
+                height=480,
+                codec="jpeg",
+                data=b"\xff\xd8" + (f"b{i:04d}".encode() * 400) + b"\xff\xd9",
+                frame_id="cam_b_frame",
+                topic="/cam/b/compressed",
+            )
+        )
+    w2.close()
+
+    with mcap3.open("wb") as f:
+        w3 = Writer(f, chunk_size=4096, compression=CompressionType.LZ4)
+        w3.start(profile="ros2", library="test")
+        s_str = w3.register_schema("std_msgs/msg/String", "ros2msg", b"string data\n")
+        ch_str = w3.register_channel("/status", "cdr", s_str, {"source": "ros2"})
+        ch_raw = w3.register_channel("/raw_no_schema", "raw", 0, {})
+        for i in range(60):
+            gap = 5_000_000_000 if i >= 30 else 0
+            ts = base_ns + gap + i * 20_000_000 + 10_000_000
+            w3.add_message(
+                ch_str, log_time=ts, data=f"msg-{i}".encode(), publish_time=ts, sequence=i
+            )
+            w3.add_message(
+                ch_raw, log_time=ts, data=f"raw-{i}".encode(), publish_time=ts, sequence=i
+            )
+        w3.finish()
+
+    offsets = {"host_b": -15_000_000}
+    out_seq = tmp_path / f"merged_seq_{compression}.mcap"
+    out_par = tmp_path / f"merged_par_{compression}.mcap"
+
+    res_seq = merge_mcap_files(
+        [mcap1, mcap2, mcap3],
+        out_seq,
+        time_offsets_ns=offsets,
+        compression=compression,
+        workers=1,
+        chunk_size=16 * 1024,
+    )
+
+    progress_updates: list[tuple[int, int]] = []
+    res_par = merge_mcap_files(
+        [mcap1, mcap2, mcap3],
+        out_par,
+        time_offsets_ns=offsets,
+        compression=compression,
+        workers=4,
+        chunk_size=16 * 1024,
+        on_progress=lambda done, total: progress_updates.append((done, total)),
+    )
+
+    assert res_seq["workers"] == 1
+    assert res_par["workers"] >= 2
+    assert res_par["total_messages"] == res_seq["total_messages"] == 240
+    assert res_par["topic_counts"] == res_seq["topic_counts"]
+
+    # Verify progress updates were monotonic and reached completion
+    assert progress_updates[0] == (0, 240)
+    assert progress_updates[-1] == (240, 240)
+    dones = [d for d, _t in progress_updates]
+    assert dones == sorted(dones)
+
+    # Verify identical ordered messages across SeekingReader + NonSeekingReader with CRC checks
+    msgs_seq = _read_all_messages_strict(out_seq)
+    msgs_par = _read_all_messages_strict(out_par)
+    assert msgs_par == msgs_seq
+    times = [m[2] for m in msgs_par]
+    assert times == sorted(times)
+
+    # Verify ChunkIndex, MessageIndex, Statistics, MetadataIndex, and topic/time seeking
+    with out_par.open("rb") as f:
+        r = SeekingReader(f, validate_crcs=True)
+        summary = r.get_summary()
+        assert summary is not None and summary.statistics is not None
+        stats = summary.statistics
+        assert stats.message_count == 240
+        assert stats.channel_count == 4
+        assert stats.schema_count == 2  # CompressedImage + std_msgs/msg/String
+        assert stats.chunk_count >= 4
+        assert stats.metadata_count == 1
+        assert stats.message_start_time == times[0]
+        assert stats.message_end_time == times[-1]
+        assert sum(stats.channel_message_counts.values()) == 240
+
+        meta_records = list(r.iter_metadata())
+        assert len(meta_records) == 1
+        assert meta_records[0].name == "cambridge_merge"
+        assert meta_records[0].metadata["total_messages"] == "240"
+
+        # Time-range + topic filtered seek across stitched chunk boundaries
+        mid_start = base_ns + 200_000_000
+        mid_end = base_ns + 5_200_000_000
+        filtered_par = [
+            (c.topic, m.log_time, m.data)
+            for _s, c, m in r.iter_messages(
+                topics=["/cam/b/compressed", "/raw_no_schema"],
+                starting_at=mid_start,
+                ending_before=mid_end,
+            )
+        ]
+
+    with out_seq.open("rb") as f:
+        r_seq = SeekingReader(f, validate_crcs=True)
+        filtered_seq = [
+            (c.topic, m.log_time, m.data)
+            for _s, c, m in r_seq.iter_messages(
+                topics=["/cam/b/compressed", "/raw_no_schema"],
+                starting_at=mid_start,
+                ending_before=mid_end,
+            )
+        ]
+    assert filtered_par == filtered_seq
+    assert len(filtered_par) > 0
+
+
+def test_parallel_merge_falls_back_cleanly_for_unchunked_and_empty_inputs(
+    tmp_path: Path,
+) -> None:
+    """Unchunked input MCAPs fall back cleanly to single-process merge without error."""
+    base_ns = 1_735_200_000_000_000_000
+    unchunked = tmp_path / "unchunked.mcap"
+    empty_mcap = tmp_path / "empty.mcap"
+    out = tmp_path / "merged_fallback.mcap"
+
+    with unchunked.open("wb") as f:
+        w = Writer(f, use_chunking=False)
+        w.start(profile="ros2", library="test")
+        sid = w.register_schema("std_msgs/msg/String", "ros2msg", b"string data\n")
+        cid = w.register_channel("/chat", "cdr", sid)
+        for i in range(20):
+            ts = base_ns + i * 1_000_000
+            w.add_message(cid, log_time=ts, data=f"hi-{i}".encode(), publish_time=ts, sequence=i)
+        w.finish()
+
+    with empty_mcap.open("wb") as f:
+        w = Writer(f)
+        w.start(profile="ros2", library="test")
+        w.finish()
+
+    res = merge_mcap_files([unchunked, empty_mcap], out, workers=4)
+    assert res["workers"] == 1
+    assert res["total_messages"] == 20
+    msgs = _read_all_messages_strict(out)
+    assert len(msgs) == 20

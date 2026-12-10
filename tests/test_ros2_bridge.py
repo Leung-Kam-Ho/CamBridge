@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import socket
+import sys
 import time
+import types
 from pathlib import Path
+from typing import Any
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 from mcap.reader import make_reader
@@ -21,7 +25,7 @@ from cambridge.config import (
 from cambridge.controller import MultiHostOrchestrator
 from cambridge.protocol import CapturedFrame
 from cambridge.recorder import McapCameraWriter, write_ros2_bag_metadata
-from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
+from cambridge.ros2 import MockROS2Runtime, RclpyROS2Runtime, ROS2BridgeAgent
 from cambridge.ui import create_app
 
 
@@ -196,3 +200,105 @@ def test_end_to_end_cameras_plus_ros2_bridge_and_unified_mcap_merge(tmp_path: Pa
     finally:
         bridge.stop()
         orchestrator.stop()
+
+
+def test_rclpy_runtime_raw_subscription_and_hz_calculation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RclpyROS2Runtime subscribes via create_subscription(..., raw=True) and computes Hz."""
+    fake_rclpy = types.ModuleType("rclpy")
+    fake_qos = types.ModuleType("rclpy.qos")
+
+    class _FakeEnum:
+        BEST_EFFORT = "BEST_EFFORT"
+        VOLATILE = "VOLATILE"
+        KEEP_LAST = "KEEP_LAST"
+
+    class _FakeQoSProfile:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_qos.ReliabilityPolicy = _FakeEnum
+    fake_qos.DurabilityPolicy = _FakeEnum
+    fake_qos.HistoryPolicy = _FakeEnum
+    fake_qos.QoSProfile = _FakeQoSProfile
+    fake_rclpy.qos = fake_qos
+
+    monkeypatch.setitem(sys.modules, "rclpy", fake_rclpy)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos)
+
+    class _FakeInt64:
+        pass
+
+    class _FakeNode:
+        """Mimics real rclpy.node.Node (which has NO create_generic_subscription)."""
+
+        def __init__(self) -> None:
+            self.created: list[tuple[Any, str, Any, Any, bool]] = []
+
+        def get_topic_names_and_types(self) -> list[tuple[str, list[str]]]:
+            return [
+                ("/auto/count", ["std_msgs/msg/Int64"]),
+                ("/custom/unknown", ["custom_pkg/msg/DoesNotExist"]),
+            ]
+
+        def count_publishers(self, topic: str) -> int:
+            return 1 if topic in ("/auto/count", "/custom/unknown") else 0
+
+        def create_subscription(
+            self,
+            msg_type: Any,
+            topic: str,
+            callback: Any,
+            qos_profile: Any,
+            *,
+            raw: bool = False,
+        ) -> dict[str, Any]:
+            self.created.append((msg_type, topic, callback, qos_profile, raw))
+            return {"topic": topic, "cb": callback}
+
+    rt = RclpyROS2Runtime(monitored_topics=["auto/count", "/custom/unknown"])
+    fake_node = _FakeNode()
+    rt._node = fake_node
+
+    monkeypatch.setattr(
+        RclpyROS2Runtime,
+        "_resolve_message_class",
+        staticmethod(lambda t: _FakeInt64 if t == "std_msgs/msg/Int64" else None),
+    )
+
+    rt._refresh_generic_subscriptions()
+
+    # Should have created a raw subscription for /auto/count (normalized leading slash)
+    assert len(fake_node.created) == 1
+    msg_cls, sub_topic, cb, qos, is_raw = fake_node.created[0]
+    assert msg_cls is _FakeInt64
+    assert sub_topic == "/auto/count"
+    assert is_raw is True
+    assert qos.kwargs["reliability"] == "BEST_EFFORT"
+    assert qos.kwargs["durability"] == "VOLATILE"
+
+    # Simulate 10 Hz message arrivals via callback
+    base_ns = 10_000_000_000
+    cur_ns = base_ns
+    monkeypatch.setattr(time, "monotonic_ns", lambda: cur_ns)
+    for i in range(11):
+        cur_ns = base_ns + i * 100_000_000
+        cb(b"\x00\x01\x00\x00")
+
+    statuses = {s.topic: s for s in rt.get_topic_statuses()}
+    assert statuses["auto/count"].msg_type == "std_msgs/msg/Int64"
+    assert statuses["auto/count"].publishers == 1
+    assert statuses["auto/count"].messages_seen == 11
+    assert statuses["auto/count"].hz == pytest.approx(10.0, rel=0.02)
+    assert statuses["auto/count"].active is True
+
+    # Unknown custom message type shouldn't crash and reports publisher/type cleanly
+    assert statuses["/custom/unknown"].msg_type == "custom_pkg/msg/DoesNotExist"
+    assert statuses["/custom/unknown"].publishers == 1
+    assert statuses["/custom/unknown"].hz == 0.0
+
+    # After 2.5s without messages, a 10 Hz topic decays cleanly to 0.0 Hz
+    cur_ns = base_ns + 3_600_000_000
+    stale_statuses = {s.topic: s for s in rt.get_topic_statuses()}
+    assert stale_statuses["auto/count"].hz == 0.0
