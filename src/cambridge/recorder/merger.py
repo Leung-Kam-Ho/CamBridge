@@ -409,6 +409,7 @@ def _stitch_merged_mcap(
     schemas: dict[int, Schema],
     channels: dict[int, Channel],
     slice_results: list[_MergeSliceResult],
+    on_write_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[int, dict[str, int]]:
     """Stitch worker-built raw Chunk+MessageIndex files into one spec-valid indexed MCAP."""
     ordered = sorted(slice_results, key=lambda r: r.slice_index)
@@ -445,6 +446,13 @@ def _stitch_merged_mcap(
     chunk_indices: list[ChunkIndex] = []
     metadata_indexes: list[MetadataIndex] = []
 
+    total_chunk_bytes = sum(
+        Path(res.out_chunks_path).stat().st_size for res in ordered if res.chunk_metas
+    )
+    bytes_copied = 0
+    if on_write_progress is not None:
+        on_write_progress(0, total_chunk_bytes)
+
     with output_path.open("wb") as out_f:
         out_f.write(MCAP0_MAGIC)
         rb = RecordBuilder()
@@ -460,7 +468,14 @@ def _stitch_merged_mcap(
                 continue
             base_offset = out_f.tell()
             with Path(res.out_chunks_path).open("rb") as chunk_f:
-                shutil.copyfileobj(chunk_f, out_f, length=_COPY_BUF_BYTES)
+                while True:
+                    buf = chunk_f.read(_COPY_BUF_BYTES)
+                    if not buf:
+                        break
+                    out_f.write(buf)
+                    bytes_copied += len(buf)
+                    if on_write_progress is not None:
+                        on_write_progress(bytes_copied, total_chunk_bytes)
             for cm in res.chunk_metas:
                 chunk_indices.append(
                     ChunkIndex(
@@ -602,6 +617,9 @@ def _stitch_merged_mcap(
         ).write(footer_rb)
         out_f.write(footer_rb.end())
         out_f.write(MCAP0_MAGIC)
+
+    if on_write_progress is not None:
+        on_write_progress(total_chunk_bytes, total_chunk_bytes)
 
     return total_messages, topic_counts
 
@@ -890,6 +908,7 @@ def merge_mcap_files(
     time_offsets_ns: dict[str, int] | None = None,
     compression: str = "none",
     on_progress: Callable[[int, int], None] | None = None,
+    on_write_progress: Callable[[int, int], None] | None = None,
     workers: int | None = None,
     chunk_size: int = 1024 * 1024,
 ) -> dict[str, object]:
@@ -906,6 +925,8 @@ def merge_mcap_files(
             to add to every message's log_time and publish_time.
         compression: Output MCAP chunk compression ("none", "lz4", or "zstd").
         on_progress: Optional callback invoked with (messages_merged, total_expected_messages).
+        on_write_progress: Optional callback invoked with (bytes_written, total_bytes) while
+            stitching worker chunks into the final output MCAP file.
         workers: Number of parallel worker processes (default: auto up to 8 CPU cores;
             pass 1 to force single-process merge).
         chunk_size: Target uncompressed MCAP chunk size in bytes (default: 1 MiB).
@@ -1074,12 +1095,16 @@ def merge_mcap_files(
                 for fut in as_completed(futs):
                     slice_results.append(fut.result())
 
+        if on_progress is not None:
+            on_progress(total_expected, total_expected)
+
         total_messages, topic_counts = _stitch_merged_mcap(
             output_path=out,
             input_paths=input_paths,
             schemas=global_schemas,
             channels=global_channels,
             slice_results=slice_results,
+            on_write_progress=on_write_progress,
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

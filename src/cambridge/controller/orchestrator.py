@@ -530,12 +530,24 @@ class MultiHostOrchestrator:
                                     total,
                                 )
 
+                    def _on_write_progress(written: int, total: int) -> None:
+                        self._set_merge_progress(
+                            phase="writing",
+                            done=written,
+                            total=max(1, total),
+                            detail=(
+                                f"Writing {merged_out.name}: "
+                                f"{written / 1e6:.1f}/{total / 1e6:.1f} MB"
+                            ),
+                        )
+
                     merge_info = merge_mcap_files(
                         fetched_paths,
                         merged_out,
                         time_offsets_ns=merge_offsets if merge_offsets else None,
                         compression=self.config.recording.mcap_compression,
                         on_progress=_on_merge_progress,
+                        on_write_progress=_on_write_progress,
                     )
                     merged_mcap_path = str(merged_out)
             finally:

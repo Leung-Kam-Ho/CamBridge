@@ -14,15 +14,20 @@ from mcap.reader import make_reader
 from rich.console import Console
 from rich.progress import (
     BarColumn,
+    DownloadColumn,
     MofNCompleteColumn,
     Progress,
+    ProgressColumn,
     SpinnerColumn,
+    Task,
     TaskProgressColumn,
     TextColumn,
     TimeElapsedColumn,
     TimeRemainingColumn,
+    TransferSpeedColumn,
 )
 from rich.table import Table
+from rich.text import Text
 
 from cambridge.capture import discover_all_devices
 from cambridge.config import (
@@ -351,6 +356,23 @@ def record(
         agent.stop()
 
 
+class _AdaptiveCountColumn(ProgressColumn):
+    """Show bytes + throughput for byte tasks and M/N count for message/frame tasks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._m_of_n = MofNCompleteColumn()
+        self._download = DownloadColumn()
+        self._speed = TransferSpeedColumn()
+
+    def render(self, task: Task) -> Text:
+        if task.fields.get("unit") == "bytes":
+            dl = self._download.render(task)
+            spd = self._speed.render(task)
+            return Text.assemble(dl, (" • ", "dim"), spd)
+        return self._m_of_n.render(task)
+
+
 @app.command()
 def merge(
     output: Path = typer.Argument(..., help="Destination merged .mcap path."),
@@ -376,7 +398,7 @@ def merge(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
         BarColumn(),
-        MofNCompleteColumn(),
+        _AdaptiveCountColumn(),
         TaskProgressColumn(),
         TextColumn("•"),
         TimeElapsedColumn(),
@@ -384,10 +406,23 @@ def merge(
         TimeRemainingColumn(),
         console=console,
     ) as progress:
-        task_id = progress.add_task("Merging MCAP", total=None)
+        merge_task_id = progress.add_task("Merging MCAP", total=None, unit="msgs")
+        write_task_id: int | None = None
 
         def _on_merge_progress(done: int, total: int) -> None:
-            progress.update(task_id, total=total or None, completed=done)
+            progress.update(merge_task_id, total=total or None, completed=done)
+
+        def _on_write_progress(written: int, total: int) -> None:
+            nonlocal write_task_id
+            if write_task_id is None:
+                write_task_id = progress.add_task(
+                    f"Writing {output.name}",
+                    total=total or None,
+                    completed=written,
+                    unit="bytes",
+                )
+            else:
+                progress.update(write_task_id, total=total or None, completed=written)
 
         try:
             summary = merge_mcap_files(
@@ -396,6 +431,7 @@ def merge(
                 compression=compression,
                 workers=workers,
                 on_progress=_on_merge_progress,
+                on_write_progress=_on_write_progress,
             )
         except RuntimeError as exc:
             progress.stop()

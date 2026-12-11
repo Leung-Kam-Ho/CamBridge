@@ -363,6 +363,7 @@ def test_parallel_merge_matches_single_process_exactly(
     )
 
     progress_updates: list[tuple[int, int]] = []
+    write_updates: list[tuple[int, int]] = []
     res_par = merge_mcap_files(
         [mcap1, mcap2, mcap3],
         out_par,
@@ -371,6 +372,7 @@ def test_parallel_merge_matches_single_process_exactly(
         workers=4,
         chunk_size=16 * 1024,
         on_progress=lambda done, total: progress_updates.append((done, total)),
+        on_write_progress=lambda written, total: write_updates.append((written, total)),
     )
 
     assert res_seq["workers"] == 1
@@ -378,11 +380,17 @@ def test_parallel_merge_matches_single_process_exactly(
     assert res_par["total_messages"] == res_seq["total_messages"] == 240
     assert res_par["topic_counts"] == res_seq["topic_counts"]
 
-    # Verify progress updates were monotonic and reached completion
+    # Verify merge and write progress updates were monotonic and reached completion
     assert progress_updates[0] == (0, 240)
     assert progress_updates[-1] == (240, 240)
     dones = [d for d, _t in progress_updates]
     assert dones == sorted(dones)
+
+    assert len(write_updates) >= 2
+    assert write_updates[0][0] == 0
+    assert write_updates[-1][0] == write_updates[-1][1] > 0
+    written_seq = [w for w, _t in write_updates]
+    assert written_seq == sorted(written_seq)
 
     # Verify identical ordered messages across SeekingReader + NonSeekingReader with CRC checks
     msgs_seq = _read_all_messages_strict(out_seq)
