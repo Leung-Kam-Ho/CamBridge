@@ -466,3 +466,53 @@ def test_parallel_merge_falls_back_cleanly_for_unchunked_and_empty_inputs(
     assert res["total_messages"] == 20
     msgs = _read_all_messages_strict(out)
     assert len(msgs) == 20
+
+
+def test_expand_mcap_inputs_skips_macos_metadata_files(tmp_path: Path) -> None:
+    """macOS AppleDouble ._*.mcap and hidden directories like .Trashes are ignored."""
+    real_mcap = tmp_path / "seg0000.mcap"
+    apple_double = tmp_path / "._seg0000.mcap"
+    trashed = tmp_path / ".Trashes" / "old.mcap"
+    trashed.parent.mkdir(parents=True)
+
+    real_mcap.write_bytes(b"real")
+    apple_double.write_bytes(b"junk")
+    trashed.write_bytes(b"trash")
+
+    # Directory expansion skips both ._*.mcap and hidden subfolders
+    assert expand_mcap_inputs([tmp_path]) == [real_mcap]
+    # Direct file list (e.g. shell glob) also skips ._*.mcap
+    assert expand_mcap_inputs([real_mcap, apple_double]) == [real_mcap]
+
+
+def test_merge_reports_exact_corrupted_mcap_filename(tmp_path: Path) -> None:
+    """Truncated/corrupted MCAP raises RuntimeError naming the exact offending file."""
+    good = tmp_path / "good_seg0000.mcap"
+    bad = tmp_path / "bad_truncated_seg0008.mcap"
+    out = tmp_path / "merged.mcap"
+
+    w = McapCameraWriter(good)
+    w.write_frame(
+        CapturedFrame(
+            camera_id="cam_0",
+            machine_id="host",
+            seq=0,
+            wall_ns=1_735_000_000_000_000_000,
+            mono_ns=0,
+            hw_pts_ns=None,
+            width=640,
+            height=480,
+            codec="jpeg",
+            data=b"\xff\xd8ok\xff\xd9",
+            frame_id="cam_0_frame",
+            topic="/cam/cam_0/compressed",
+        )
+    )
+    w.close()
+
+    # Truncate a valid MCAP mid-file so it has valid magic but no footer
+    good_bytes = good.read_bytes()
+    bad.write_bytes(good_bytes[: max(16, len(good_bytes) // 2)])
+
+    with pytest.raises(RuntimeError, match=r"bad_truncated_seg0008\.mcap"):
+        merge_mcap_files([good, bad], out)

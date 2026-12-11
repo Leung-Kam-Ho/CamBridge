@@ -79,10 +79,10 @@ def expand_mcap_inputs(
             candidates = [
                 c
                 for c in sorted(p.rglob("*.mcap"), key=lambda x: str(x))
-                if not c.name.startswith(".")
+                if not any(part.startswith(".") for part in c.relative_to(p).parts)
             ]
         else:
-            candidates = [p]
+            candidates = [] if p.name.startswith("._") else [p]
         for c in candidates:
             resolved = c.resolve()
             if exclude_resolved is not None and resolved == exclude_resolved:
@@ -207,6 +207,7 @@ def _merge_slice_worker(job: _MergeSliceJob, progress_queue: Any = None) -> _Mer
 
     open_files = []
     iterators: list[Iterator[tuple[Any, Any, Any]]] = []
+    src_paths: list[str] = []
     src_offsets: list[int] = []
     src_chan_maps: list[dict[int, int]] = []
     # Heap items: (adj_log_time, src_idx, msg_counter, out_chan_id, message)
@@ -293,14 +294,21 @@ def _merge_slice_worker(job: _MergeSliceJob, progress_queue: Any = None) -> _Mer
         for local_idx, (src_path_str, offset_ns, chan_map) in enumerate(job.sources):
             f = Path(src_path_str).open("rb")
             open_files.append(f)
-            reader = make_reader(f)
-            raw_start = (job.adj_start_ns - offset_ns) if job.adj_start_ns is not None else None
-            raw_end = (job.adj_end_ns - offset_ns) if job.adj_end_ns is not None else None
-            it = reader.iter_messages(starting_at=raw_start, ending_before=raw_end)
+            try:
+                reader = make_reader(f)
+                raw_start = (job.adj_start_ns - offset_ns) if job.adj_start_ns is not None else None
+                raw_end = (job.adj_end_ns - offset_ns) if job.adj_end_ns is not None else None
+                it = reader.iter_messages(starting_at=raw_start, ending_before=raw_end)
+                first = next(it, None)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Corrupted or truncated MCAP file '{src_path_str}': "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             iterators.append(it)
+            src_paths.append(src_path_str)
             src_offsets.append(offset_ns)
             src_chan_maps.append(chan_map)
-            first = next(it, None)
             if first is not None:
                 _s, _c, msg = first
                 out_ch = chan_map[msg.channel_id]
@@ -355,7 +363,13 @@ def _merge_slice_worker(job: _MergeSliceJob, progress_queue: Any = None) -> _Mer
                     progress_queue.put(unflushed_progress)
                     unflushed_progress = 0
 
-                nxt = next(iterators[local_idx], None)
+                try:
+                    nxt = next(iterators[local_idx], None)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Corrupted or truncated MCAP file '{src_paths[local_idx]}': "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
                 if nxt is not None:
                     counters[local_idx] += 1
                     _ns, _nc, n_msg = nxt
@@ -604,6 +618,7 @@ def _merge_single_process(
     comp_type = _validate_compression(compression)
     open_files = []
     iterators: list[Iterator[tuple[Any, Any, Any]]] = []
+    src_paths: list[Path] = []
     src_offsets: list[int] = []
     # Heap items: (adjusted_log_time, source_idx, msg_counter, schema, channel, message)
     heap: list[tuple[int, int, int, Any, Any, Any]] = []
@@ -614,18 +629,25 @@ def _merge_single_process(
             src_path = Path(src_path_raw)
             f = src_path.open("rb")
             open_files.append(f)
-            reader = make_reader(f)
             try:
-                summary = reader.get_summary()
-                if summary is not None and summary.statistics is not None:
-                    total_expected += int(summary.statistics.message_count)
-            except Exception:
-                pass
-            it = reader.iter_messages()
+                reader = make_reader(f)
+                try:
+                    summary = reader.get_summary()
+                    if summary is not None and summary.statistics is not None:
+                        total_expected += int(summary.statistics.message_count)
+                except Exception:
+                    pass
+                it = reader.iter_messages()
+                first = next(it, None)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Corrupted or truncated MCAP file '{src_path}': "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
             iterators.append(it)
+            src_paths.append(src_path)
             offset = offsets.get(str(src_path), offsets.get(src_path.stem, 0))
             src_offsets.append(offset)
-            first = next(it, None)
             if first is not None:
                 schema, channel, message = first
                 heapq.heappush(
@@ -690,7 +712,13 @@ def _merge_single_process(
                 if on_progress is not None and (total_messages % progress_stride == 0):
                     on_progress(total_messages, max(total_expected, total_messages))
 
-                nxt = next(iterators[src_idx], None)
+                try:
+                    nxt = next(iterators[src_idx], None)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Corrupted or truncated MCAP file '{src_paths[src_idx]}': "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
                 if nxt is not None:
                     counters[src_idx] += 1
                     n_schema, n_channel, n_message = nxt

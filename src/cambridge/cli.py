@@ -389,13 +389,18 @@ def merge(
         def _on_merge_progress(done: int, total: int) -> None:
             progress.update(task_id, total=total or None, completed=done)
 
-        summary = merge_mcap_files(
-            resolved_inputs,
-            output,
-            compression=compression,
-            workers=workers,
-            on_progress=_on_merge_progress,
-        )
+        try:
+            summary = merge_mcap_files(
+                resolved_inputs,
+                output,
+                compression=compression,
+                workers=workers,
+                on_progress=_on_merge_progress,
+            )
+        except RuntimeError as exc:
+            progress.stop()
+            console.print(f"[bold red]Merge failed:[/bold red] {exc}")
+            raise typer.Exit(code=1) from None
     console.print(
         f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']} "
         f"(workers={summary['workers']})"
