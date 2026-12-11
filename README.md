@@ -8,7 +8,7 @@ Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchr
 - **ROS 2 Bridge & Docker Ready:** Bridges native macOS/Linux cameras into ROS 2 (`sensor_msgs/msg/CompressedImage` + optional `sensor_msgs/msg/CameraInfo`) preserving original host capture timestamps, monitors ROS 2 topics, and merges ROS 2 bag recordings into one unified `.mcap` + `metadata.yaml`.
 - **Clock-Sync Health Monitoring:** Real-time 4-timestamp NTP/RTT skew measurement between all hosts and the Docker VM, plus `chronyc tracking` support.
 - **Standalone & Offline Video Export:** Works without ROS 2 or Docker; exports synchronized multi-camera grid `.mp4` videos with live decoded ROS 2 message HUD overlays.
-- **Web UI + Textual TUI:** Multiplexed WebSocket live multi-camera grid in the browser and an SSH-friendly Textual terminal UI.
+- **Web UI + Textual TUI:** Multiplexed WebSocket live multi-camera grid in the browser (click any camera preview for live fullscreen view with `←`/`→` switching) and an SSH-friendly Textual terminal UI.
 
 ---
 
@@ -131,7 +131,8 @@ Works across any mix of **macOS + Linux**, **Linux + Linux**, or **macOS + macOS
    uv run cambridge agent --config configs/distributed_2pc.yaml --machine pc2 --connect tcp/lablab.local:7447
    ```
    *(Add `--full-stream` if you also want PC 2's cameras republished live into ROS 2.)*
-3. **Open `http://127.0.0.1:8090`** on PC 1 (or `http://<PC1_IP>:8090` from another machine) to monitor all 6 live feeds, clock skew, and press **`R`** for synchronized recording + automatic MCAP merge.
+3. **Open `http://127.0.0.1:8090`** on PC 1 (or `http://<PC1_IP>:8090` from another machine) to monitor all 6 live feeds (click any camera image for live fullscreen view), check clock skew, and press **`R`** for synchronized recording + automatic MCAP merge.
+   *(Tip: for very large multi-hour recordings, set `transport.auto_merge: false` in the controller's YAML config to skip pulling `.mcap` segments over Zenoh on stop, copy them via fast storage/LAN, and merge offline with `cambridge merge`.)*
 
 ---
 
@@ -232,7 +233,7 @@ If your main robot stack runs in its own Docker Compose project (for example, `c
 
 > **Custom ROS 2 Message Packages (e.g., `custom_interfaces`):**
 > - Topics using standard ROS 2 types (`std_msgs`, `sensor_msgs`, `geometry_msgs`, `tf2_msgs`, etc.) work out of the box.
-> - If any selected topic uses a custom message package, both live Hz monitoring (`create_generic_subscription`) and `ros2 bag record -s mcap` require that package's compiled type-support libraries inside the CamBridge container—either mount/copy the compiled `install/` workspace and `source` its `setup.bash` in `docker/entrypoint.sh`, or build CamBridge's bridge image `FROM` your robot's ROS 2 image.
+> - If any selected topic uses a custom message package, both live Hz monitoring (`create_subscription(..., raw=True)`) and `ros2 bag record -s mcap` require that package's compiled type-support libraries inside the CamBridge container—either mount/copy the compiled `install/` workspace and `source` its `setup.bash` in `docker/entrypoint.sh`, or build CamBridge's bridge image `FROM` your robot's ROS 2 image.
 
 ---
 
@@ -264,15 +265,26 @@ Defaults to full **`1920×1080` per camera tile** and **automatically splits int
 # Default: 1920x1080 per camera, auto 4K-safe split (6 cams -> 2x 3840x2160 MP4s), auto multi-core parallel:
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap
 
+# Choose grid layout in a single file (--cols 3 -> 3x2, --cols 2 -> 2x3) and encoding quality:
+#   --quality standard : default (24 Mbps >=4K / 12 Mbps <4K on macOS VideoToolbox, or libx264 CRF 20)
+#   --quality high     : visually lossless (~12 Mbps per 1080p tile, e.g. 72 Mbps for 6x1080p, hardware-accelerated)
+#   --quality lossless : bit-exact lossless H.264 (libx264rgb CRF 0, zero compression artifacts; play in VLC/mpv)
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap \
+  --split 1 --cols 3 --quality high
+
 # Tune worker count explicitly (defaults to min(8, cpu_count); pass -w 1 for single-process):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap --workers 8
+
+# Put temporary parallel chunk files on an external SSD (safe on exFAT drives; keeps IPC sockets on local APFS):
+uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap \
+  --split 1 --cols 3 --quality high --temp-dir /Volumes/ExternalSSD/tmp
 
 # Export one individual 1920x1080 MP4 per camera (all synced with the same HUD timestamp):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap --per-camera
 
-# Or force a single combined MP4 at smaller tile size (e.g. 640x480 -> 1920x960):
+# Or force a single 4K-safe MP4 at 720p tiles (e.g. 3x2 -> 3840x1440, 2x3 -> 2560x2160):
 uv run cambridge export-video recordings/<session_id>/<session_id>_merged.mcap \
-  --tile-width 640 --tile-height 480 --split 1 --fps 30
+  --tile-width 1280 --tile-height 720 --split 1 --cols 3 --fps 30
 ```
 
 ### Replay with `ros2 bag play`
@@ -292,13 +304,18 @@ ros2 bag play recordings/<session_id>/<session_id>_merged.mcap -s mcap
 ### Visual Inspection (Foxglove Studio / Rerun)
 Drag any `.mcap` file directly into **Foxglove Studio** or **Rerun** on macOS or Linux—all camera topics (`/cam/*/compressed`), calibrations (`/cam/*/camera_info`), and ROS 2 topics play back synchronized out of the box.
 
-### Manual MCAP Merge (Files or Folders, Sorted by Name)
+### Manual MCAP Merge (Files or Folders, Parallel or Single-Process)
+`cambridge merge` recursively discovers `.mcap` files (including `*_ros2_bag/` subfolders, ignoring macOS `._*.mcap` and hidden folders), sorts every message strictly by nanosecond `log_time`, and supports multi-core parallel time-sliced chunk merging (`-w` / `--workers`) with live merge & write progress bars:
+
 ```bash
-# Pass a session folder directly to merge all .mcap segments sorted by filename:
+# Pass a session folder directly to merge all camera + ros2_bag .mcap segments:
 uv run cambridge merge recordings/<session_id>/combined.mcap recordings/<session_id>
 
-# Or combine specific files / multiple folders:
-uv run cambridge merge combined.mcap pc1_folder/ pc2_folder/ ros2_bag/
+# Combine multiple host folders with parallel ZSTD compression (optional --temp-dir for external SSD scratch):
+uv run cambridge merge combined.mcap pc1_folder/ pc2_folder/ --compression zstd -w 8 --temp-dir /Volumes/ExternalSSD/tmp
+
+# Force single-process streaming merge (zero temporary disk space; ideal for 100+ GB uncompressed external drives):
+uv run cambridge merge combined.mcap pc1_folder/ pc2_folder/ -w 1
 ```
 
 ---
@@ -329,8 +346,8 @@ CamBridge continuously probes inter-machine clock skew in the UI (Green `< 2 ms`
 | `uv run cambridge ros2-bridge -c <cfg.yaml> --connect tcp/<ip>:7447` | Run ROS 2 `CompressedImage` bridge, topic monitor, and MCAP bag recorder. |
 | `uv run cambridge tui [--url http://127.0.0.1:8090 \| -c <cfg.yaml>]` | Launch interactive Textual TUI for terminal / SSH monitoring & recording. |
 | `uv run cambridge inspect <file.mcap>` | Show MCAP profile, duration, topics, schemas, and message counts. |
-| `uv run cambridge merge <out.mcap> <in1.mcap> <in2.mcap> ...` | Merge multiple MCAP files into one time-sorted ROS 2 MCAP + `metadata.yaml`. |
-| `uv run cambridge export-video <file.mcap> [-o out.mp4]` | Render all cameras into a grid `.mp4` with bottom-left ROS 2 message HUD. |
+| `uv run cambridge merge <out.mcap> <in1> [in2 ...] [--compression none\|lz4\|zstd] [-w N] [--temp-dir <dir>]` | Merge multiple MCAP files/folders into one time-sorted ROS 2 MCAP + `metadata.yaml` (supports parallel chunk stitching). |
+| `uv run cambridge export-video <file.mcap> [-o out.mp4] [--cols N] [--split N] [--quality standard\|high\|lossless] [--temp-dir <dir>]` | Render all cameras into a grid `.mp4` with bottom-left ROS 2 message HUD. |
 
 ---
 

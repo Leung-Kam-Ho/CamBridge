@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import av
+import pytest
 from mcap.writer import CompressionType, Writer
 from PIL import Image
 
@@ -315,3 +316,56 @@ def test_format_custom_ros2msg_schema_cdr() -> None:
     assert "roll_angle=12.5" in txt
     assert "lazer=88" in txt
     assert "connected=True" in txt
+
+
+@pytest.mark.parametrize("quality", ["high", "lossless"])
+def test_export_quality_presets_and_validation(tmp_path: Path, quality: str) -> None:
+    mcap_path = tmp_path / "sample.mcap"
+    mp4_path = tmp_path / f"out_{quality}.mp4"
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (160, 120), (123, 45, 67)).save(img_buf, format="JPEG")
+    jpeg = img_buf.getvalue()
+
+    base_ns = 1_735_000_000_000_000_000
+    with mcap_path.open("wb") as f:
+        writer = Writer(f, compression=CompressionType.NONE)
+        writer.start(profile="ros2", library="test")
+        img_schema = writer.register_schema(
+            name=ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
+            encoding="ros2msg",
+            data=ROS2_COMPRESSED_IMAGE_SCHEMA.encode("utf-8"),
+        )
+        ch0 = writer.register_channel(
+            topic="/cam/c0/compressed", message_encoding="cdr", schema_id=img_schema
+        )
+        for i in range(50):
+            ts = base_ns + i * 33_333_333
+            writer.add_message(
+                ch0, ts, encode_compressed_image_cdr(ts, "c0", "jpeg", jpeg), ts, i
+            )
+        writer.finish()
+
+    custom_tmp = tmp_path / "custom_tmp"
+    res = export_mcap_to_mp4(
+        mcap_path=mcap_path,
+        output_path=mp4_path,
+        fps=30.0,
+        tile_width=160,
+        tile_height=120,
+        quality=quality,
+        workers=2,
+        temp_dir=custom_tmp,
+    )
+    assert custom_tmp.exists()
+    assert list(custom_tmp.iterdir()) == []  # temp subdir cleaned up after export
+    assert res["quality"] == quality
+    assert mp4_path.exists()
+    with av.open(str(mp4_path), mode="r") as container:
+        frames = list(container.decode(video=0))
+        assert len(frames) == res["frames_encoded"]
+        assert frames[0].width == 160
+        assert frames[0].height == 120
+
+    with pytest.raises(ValueError, match="Unsupported quality preset"):
+        export_mcap_to_mp4(mcap_path=mcap_path, output_path=mp4_path, quality="ultra")

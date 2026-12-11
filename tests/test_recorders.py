@@ -364,6 +364,7 @@ def test_parallel_merge_matches_single_process_exactly(
 
     progress_updates: list[tuple[int, int]] = []
     write_updates: list[tuple[int, int]] = []
+    custom_tmp = tmp_path / f"merge_tmp_{compression}"
     res_par = merge_mcap_files(
         [mcap1, mcap2, mcap3],
         out_par,
@@ -371,9 +372,12 @@ def test_parallel_merge_matches_single_process_exactly(
         compression=compression,
         workers=4,
         chunk_size=16 * 1024,
+        temp_dir=custom_tmp,
         on_progress=lambda done, total: progress_updates.append((done, total)),
         on_write_progress=lambda written, total: write_updates.append((written, total)),
     )
+    assert custom_tmp.exists()
+    assert list(custom_tmp.iterdir()) == []  # temp subdir cleaned up after merge
 
     assert res_seq["workers"] == 1
     assert res_par["workers"] >= 2

@@ -386,6 +386,11 @@ def merge(
         "-w",
         help="Parallel worker processes (default: auto up to 8 CPU cores; 1 for single-process).",
     ),
+    temp_dir: Path | None = typer.Option(
+        None,
+        "--temp-dir",
+        help="Directory for temporary parallel chunk files (safe on exFAT external drives).",
+    ),
 ) -> None:
     """Merge multiple MCAP files (or all .mcap files in folder(s), sorted by name)."""
     resolved_inputs = expand_mcap_inputs(list(inputs), exclude=output)
@@ -430,6 +435,7 @@ def merge(
                 output,
                 compression=compression,
                 workers=workers,
+                temp_dir=temp_dir,
                 on_progress=_on_merge_progress,
                 on_write_progress=_on_write_progress,
             )
@@ -711,19 +717,38 @@ def export_video(
         "--per-camera",
         help="Export one full-resolution MP4 per camera (all synced with the same HUD timestamp).",
     ),
+    quality: str = typer.Option(
+        "standard",
+        "--quality",
+        "-q",
+        help=(
+            "Encoding quality preset: standard, high (visually lossless, ~12 Mbps/1080p tile), "
+            "or lossless (bit-exact H.264 CRF 0)."
+        ),
+    ),
     workers: int | None = typer.Option(
         None,
         "--workers",
         "-w",
         help="Parallel worker processes (default: auto up to 8 CPU cores; 1 for single-process).",
     ),
+    temp_dir: Path | None = typer.Option(
+        None,
+        "--temp-dir",
+        help="Directory for temporary parallel video chunks (safe on exFAT external drives).",
+    ),
     no_labels: bool = typer.Option(
         False, "--no-labels", help="Hide topic label bars at the top of each camera tile."
     ),
 ) -> None:
     """Combine cameras in an MCAP into synchronized 1080p/4K MP4(s) with UTC & ROS 2 HUD."""
+    quality_norm = quality.strip().lower()
+    if quality_norm not in ("standard", "high", "lossless"):
+        raise typer.BadParameter("Quality must be one of: standard, high, lossless.")
     out_path = output or mcap_file.with_suffix(".mp4")
-    console.print(f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green]")
+    console.print(
+        f"Rendering [cyan]{mcap_file}[/cyan] -> [green]{out_path}[/green] (quality={quality_norm})"
+    )
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -751,13 +776,15 @@ def export_video(
             split=split,
             per_camera=per_camera,
             show_tile_labels=not no_labels,
+            quality=quality_norm,
             workers=workers,
+            temp_dir=temp_dir,
             on_progress=_update,
         )
     console.print(
         f"[bold green]Exported[/bold green] {len(res['outputs'])} file(s) "
         f"({res['frames_encoded']} frames @ {res['fps']}fps, {res['duration_s']}s, "
-        f"workers={res['workers']}):"
+        f"quality={res['quality']}, workers={res['workers']}):"
     )
     for item in res["outputs"]:
         console.print(

@@ -911,6 +911,7 @@ def merge_mcap_files(
     on_write_progress: Callable[[int, int], None] | None = None,
     workers: int | None = None,
     chunk_size: int = 1024 * 1024,
+    temp_dir: str | Path | None = None,
 ) -> dict[str, object]:
     """Merge multiple MCAP files into one time-sorted ROS 2 MCAP file.
 
@@ -1011,7 +1012,12 @@ def merge_mcap_files(
     if on_progress is not None:
         on_progress(0, total_expected)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="cambridge_merge_"))
+    tmp_parent: str | None = None
+    if temp_dir is not None:
+        tmp_parent_path = Path(temp_dir)
+        tmp_parent_path.mkdir(parents=True, exist_ok=True)
+        tmp_parent = str(tmp_parent_path)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cambridge_merge_", dir=tmp_parent))
     try:
         jobs: list[_MergeSliceJob] = []
         for s_idx in range(len(bounds) - 1):

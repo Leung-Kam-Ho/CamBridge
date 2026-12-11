@@ -550,14 +550,24 @@ def _decode_tile(
     return tile
 
 
+_QUALITY_PRESETS = ("standard", "high", "lossless")
+
+
 def _open_mp4_encoder(
     output_path: Path,
     width: int,
     height: int,
     fps: float,
     faststart: bool = True,
+    quality: str = "standard",
 ) -> tuple[Any, Any]:
     """Open an H.264 MP4 container with hardware acceleration on macOS when available."""
+    quality_norm = quality.strip().lower()
+    if quality_norm not in _QUALITY_PRESETS:
+        raise ValueError(
+            f"Unsupported quality preset '{quality}'. Choose from: {', '.join(_QUALITY_PRESETS)}."
+        )
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     options = {"movflags": "faststart"} if faststart else {}
     container = av.open(str(output_path), mode="w", options=options)
@@ -566,24 +576,44 @@ def _open_mp4_encoder(
     enc_w = width + (width % 2)
     enc_h = height + (height % 2)
 
-    codecs = (
-        ("h264_videotoolbox", "libx264", "mpeg4")
-        if sys.platform == "darwin"
-        else ("libx264", "mpeg4")
-    )
+    if quality_norm == "lossless":
+        candidates: tuple[tuple[str, str], ...] = (
+            ("libx264rgb", "rgb24"),
+            ("libx264", "yuv444p"),
+            ("libx264", "yuv420p"),
+        )
+    elif sys.platform == "darwin":
+        candidates = (
+            ("h264_videotoolbox", "yuv420p"),
+            ("libx264", "yuv420p"),
+            ("mpeg4", "yuv420p"),
+        )
+    else:
+        candidates = (
+            ("libx264", "yuv420p"),
+            ("mpeg4", "yuv420p"),
+        )
+
     stream: Any = None
-    for codec_name in codecs:
+    for codec_name, pix_fmt in candidates:
         try:
             s = container.add_stream(codec_name, rate=fps_int)
             s.width = enc_w
             s.height = enc_h
-            s.pix_fmt = "yuv420p"
+            s.pix_fmt = pix_fmt
             s.time_base = Fraction(1, fps_int)
-            if codec_name == "libx264":
-                s.options = {"preset": "veryfast", "crf": "20"}
+            if quality_norm == "lossless":
+                s.options = {"preset": "ultrafast", "crf": "0"}
+            elif codec_name == "libx264":
+                crf = "14" if quality_norm == "high" else "20"
+                s.options = {"preset": "veryfast", "crf": crf}
             elif codec_name == "h264_videotoolbox":
                 pixels = enc_w * enc_h
-                s.bit_rate = 24_000_000 if pixels >= 3840 * 2160 else 12_000_000
+                if quality_norm == "high":
+                    tile_equiv = max(1.0, pixels / (1920 * 1080))
+                    s.bit_rate = max(16_000_000, int(round(tile_equiv * 12_000_000)))
+                else:
+                    s.bit_rate = 24_000_000 if pixels >= 3840 * 2160 else 12_000_000
                 s.options = {"allow_sw": "1"}
             stream = s
             break
@@ -591,7 +621,9 @@ def _open_mp4_encoder(
             continue
     if stream is None:
         container.close()
-        raise RuntimeError("Could not initialize an MP4 video stream encoder in PyAV.")
+        raise RuntimeError(
+            f"Could not initialize an MP4 video stream encoder in PyAV (quality={quality_norm})."
+        )
     return container, stream
 
 
@@ -665,6 +697,7 @@ class _ChunkJob:
     frame_end: int  # exclusive
     show_tile_labels: bool
     faststart: bool = False
+    quality: str = "standard"
 
 
 def _render_chunk_worker(job: _ChunkJob, progress_queue: Any = None) -> tuple[int, int, str, int]:
@@ -716,6 +749,7 @@ def _render_chunk_worker(job: _ChunkJob, progress_queue: Any = None) -> tuple[in
         job.canvas_h,
         job.fps,
         faststart=job.faststart,
+        quality=job.quality,
     )
     frames_done = 0
     unflushed_progress = 0
@@ -907,7 +941,9 @@ def export_mcap_to_mp4(
     split: int | None = None,
     per_camera: bool = False,
     show_tile_labels: bool = True,
+    quality: str = "standard",
     workers: int | None = None,
+    temp_dir: str | Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, object]:
     """Render all cameras + bottom-left UTC & ROS 2 HUD from an MCAP into 1 or more MP4s.
@@ -915,6 +951,11 @@ def export_mcap_to_mp4(
     Uses multi-process time-chunk parallelism (`workers` defaults to `min(8, cpu_count)`)
     and lossless packet concatenation for fast multi-core 4K/1080p export.
     """
+    quality_norm = quality.strip().lower()
+    if quality_norm not in _QUALITY_PRESETS:
+        raise ValueError(
+            f"Unsupported quality preset '{quality}'. Choose from: {', '.join(_QUALITY_PRESETS)}."
+        )
     src_path = Path(mcap_path)
     out_base = Path(output_path)
 
@@ -1004,6 +1045,7 @@ def export_mcap_to_mp4(
                 frame_end=total_out_frames,
                 show_tile_labels=show_tile_labels,
                 faststart=True,
+                quality=quality_norm,
             )
 
             class _DirectQueue:
@@ -1020,7 +1062,12 @@ def export_mcap_to_mp4(
         # Ensure each chunk has at least 15 frames
         chunks_per_part = min(chunks_per_part, max(1, total_out_frames // 15))
 
-        tmp_dir = Path(tempfile.mkdtemp(prefix="cambridge_export_"))
+        tmp_parent: str | None = None
+        if temp_dir is not None:
+            tmp_parent_path = Path(temp_dir)
+            tmp_parent_path.mkdir(parents=True, exist_ok=True)
+            tmp_parent = str(tmp_parent_path)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="cambridge_export_", dir=tmp_parent))
         try:
             jobs: list[_ChunkJob] = []
             part_chunks: dict[int, list[tuple[int, Path]]] = {
@@ -1056,6 +1103,7 @@ def export_mcap_to_mp4(
                             frame_end=cur + cnt,
                             show_tile_labels=show_tile_labels,
                             faststart=(chunks_per_part == 1),
+                            quality=quality_norm,
                         )
                     )
                     cur += cnt
@@ -1119,6 +1167,7 @@ def export_mcap_to_mp4(
         "width": part_specs[0][4],
         "height": part_specs[0][5],
         "fps": fps,
+        "quality": quality_norm,
         "frames_encoded": total_out_frames,
         "workers": num_workers,
         "duration_s": round(duration_s, 3),
