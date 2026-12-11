@@ -191,8 +191,85 @@
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      cursor: zoom-in;
     }
     .cam-preview img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .cam-expand-hint {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      color: var(--text);
+      font-size: 0.74rem;
+      font-weight: 500;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+    .cam-preview:hover .cam-expand-hint { opacity: 1; }
+    .fs-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      background: #000;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    .fs-overlay.open { display: flex; }
+    .fs-topbar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: linear-gradient(180deg, rgba(2, 6, 23, 0.88) 0%, rgba(2, 6, 23, 0) 100%);
+      flex-wrap: wrap;
+    }
+    .fs-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .fs-title { font-weight: 600; font-size: 0.96rem; }
+    .fs-actions { display: flex; align-items: center; gap: 8px; }
+    .fs-btn {
+      border: 1px solid var(--border);
+      background: rgba(17, 24, 39, 0.85);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 6px 12px;
+      font-size: 0.82rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .fs-btn:hover { background: var(--panel-2); }
+    .fs-stage {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }
+    .fs-stage img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
     .cam-error {
       position: absolute;
       inset: 0;
@@ -230,7 +307,7 @@
     table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
     th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 500; }
-    td.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.77rem; }
+    td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.77rem; }
     .hint { font-size: 0.75rem; color: var(--muted); }
   </style>
 </head>
@@ -312,10 +389,124 @@
     </section>
   </main>
 
+  <div class="fs-overlay" id="fs-overlay" role="dialog" aria-modal="true" aria-label="Fullscreen camera view">
+    <div class="fs-topbar">
+      <div class="fs-title-group">
+        <span class="dot" id="fs-dot"></span>
+        <span class="fs-title" id="fs-title">Camera</span>
+        <span class="pill" id="fs-machine"></span>
+        <span class="pill mono" id="fs-topic"></span>
+        <span class="pill mono" id="fs-meta"></span>
+        <span class="pill mono" id="fs-fps"></span>
+      </div>
+      <div class="fs-actions">
+        <button type="button" class="fs-btn" id="fs-prev" title="Previous camera (Left Arrow)">← Prev</button>
+        <button type="button" class="fs-btn" id="fs-next" title="Next camera (Right Arrow)">Next →</button>
+        <button type="button" class="fs-btn" id="fs-close" title="Close fullscreen (Esc)">✕ Close [Esc]</button>
+      </div>
+    </div>
+    <div class="fs-stage" id="fs-stage">
+      <img id="fs-img" alt="Fullscreen camera feed" />
+    </div>
+  </div>
+
   <script>
     let isRecording = false;
     let initializedCheckboxes = false;
     const mountedCameras = new Set();
+    const latestCameraInfo = new Map();
+    const previewUrls = new Map();
+    let orderedCameraIds = [];
+    let fullscreenCamId = null;
+    let enteredNativeFullscreen = false;
+
+    const fsOverlay = document.getElementById("fs-overlay");
+    const fsImg = document.getElementById("fs-img");
+    const fsDot = document.getElementById("fs-dot");
+    const fsTitle = document.getElementById("fs-title");
+    const fsMachine = document.getElementById("fs-machine");
+    const fsTopic = document.getElementById("fs-topic");
+    const fsMeta = document.getElementById("fs-meta");
+    const fsFps = document.getElementById("fs-fps");
+
+    function updateFullscreenHeader() {
+      if (!fullscreenCamId) return;
+      const cam = latestCameraInfo.get(fullscreenCamId);
+      if (!cam) return;
+      fsDot.className = "dot " + (cam.status === "recording" ? "rec" : cam.status === "streaming" ? "ok" : cam.status === "error" ? "err" : "warn");
+      fsTitle.textContent = cam.name;
+      fsMachine.textContent = cam.machine_id;
+      fsTopic.textContent = cam.topic;
+      fsMeta.textContent = `${cam.width}x${cam.height} ${String(cam.codec || "").toUpperCase()}`;
+      fsFps.textContent = `${Number(cam.actual_fps || 0).toFixed(1)} / ${cam.target_fps} FPS`;
+    }
+
+    function openFullscreen(camId) {
+      fullscreenCamId = camId;
+      updateFullscreenHeader();
+      const cachedUrl = previewUrls.get(camId);
+      const cardImg = document.getElementById(`img-${camId}`);
+      fsImg.src = cachedUrl || (cardImg ? cardImg.src : "") || "";
+      fsImg.alt = (latestCameraInfo.get(camId)?.name) || camId;
+      fsOverlay.classList.add("open");
+      if (document.fullscreenElement !== fsOverlay && fsOverlay.requestFullscreen) {
+        fsOverlay.requestFullscreen().then(() => {
+          enteredNativeFullscreen = true;
+        }).catch(() => {
+          enteredNativeFullscreen = false;
+        });
+      }
+    }
+
+    function closeFullscreen() {
+      if (!fullscreenCamId && !fsOverlay.classList.contains("open")) return;
+      fullscreenCamId = null;
+      enteredNativeFullscreen = false;
+      fsOverlay.classList.remove("open");
+      fsImg.removeAttribute("src");
+      if (document.fullscreenElement === fsOverlay && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+
+    function stepFullscreenCamera(delta) {
+      if (!fullscreenCamId || orderedCameraIds.length <= 1) return;
+      const idx = orderedCameraIds.indexOf(fullscreenCamId);
+      if (idx === -1) return;
+      const nextIdx = (idx + delta + orderedCameraIds.length) % orderedCameraIds.length;
+      const nextId = orderedCameraIds[nextIdx];
+      fullscreenCamId = nextId;
+      updateFullscreenHeader();
+      const cachedUrl = previewUrls.get(nextId);
+      const cardImg = document.getElementById(`img-${nextId}`);
+      fsImg.src = cachedUrl || (cardImg ? cardImg.src : "") || "";
+      fsImg.alt = (latestCameraInfo.get(nextId)?.name) || nextId;
+    }
+
+    document.getElementById("fs-close").addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeFullscreen();
+    });
+    document.getElementById("fs-prev").addEventListener("click", (e) => {
+      e.stopPropagation();
+      stepFullscreenCamera(-1);
+    });
+    document.getElementById("fs-next").addEventListener("click", (e) => {
+      e.stopPropagation();
+      stepFullscreenCamera(1);
+    });
+    fsOverlay.addEventListener("click", (e) => {
+      if (e.target === fsOverlay || e.target === document.getElementById("fs-stage")) {
+        closeFullscreen();
+      }
+    });
+    fsImg.addEventListener("dblclick", closeFullscreen);
+    document.addEventListener("fullscreenchange", () => {
+      if (!document.fullscreenElement && enteredNativeFullscreen) {
+        enteredNativeFullscreen = false;
+        closeFullscreen();
+      }
+    });
 
     function ensureCameraCards(cameras) {
       const grid = document.getElementById("cam-grid");
@@ -341,8 +532,9 @@
             </div>
             <div class="cam-topic">${cam.topic}</div>
           </div>
-          <div class="cam-preview">
+          <div class="cam-preview" title="Click for fullscreen view">
             <img id="img-${cam.camera_id}" alt="${cam.name}" />
+            <span class="cam-expand-hint">⤢ Fullscreen</span>
             <div class="cam-error" id="err-${cam.camera_id}" style="display:none"></div>
           </div>
           <div class="cam-stats">
@@ -352,6 +544,10 @@
             <div><div class="stat-label">Bandwidth</div><div class="stat-val" id="bw-${cam.camera_id}">0.0 Mbps</div></div>
           </div>
         `;
+        const previewEl = card.querySelector(".cam-preview");
+        if (previewEl) {
+          previewEl.addEventListener("click", () => openFullscreen(cam.camera_id));
+        }
         grid.appendChild(card);
       }
     }
@@ -478,7 +674,9 @@
       }
 
       ensureCameraCards(data.cameras);
+      orderedCameraIds = data.cameras.map(c => c.camera_id);
       for (const cam of data.cameras) {
+        latestCameraInfo.set(cam.camera_id, cam);
         const dot = document.getElementById(`dot-${cam.camera_id}`);
         if (dot) {
           dot.className = "dot " + (cam.status === "recording" ? "rec" : cam.status === "streaming" ? "ok" : cam.status === "error" ? "err" : "warn");
@@ -505,6 +703,9 @@
             reconnEl.style.display = "none";
           }
         }
+      }
+      if (fullscreenCamId) {
+        updateFullscreenHeader();
       }
 
       const tbody = document.getElementById("sessions-body");
@@ -542,13 +743,28 @@
 
     document.addEventListener("keydown", (e) => {
       if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+      if (fullscreenCamId) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeFullscreen();
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          stepFullscreenCamera(-1);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          stepFullscreenCamera(1);
+          return;
+        }
+      }
       if (e.key === "r" || e.key === "R") {
         e.preventDefault();
         toggleRecording();
       }
     });
-
-    const previewUrls = new Map();
 
     function connectPreviewsWS() {
       const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -570,6 +786,9 @@
         const prevUrl = previewUrls.get(camId);
         previewUrls.set(camId, nextUrl);
         img.src = nextUrl;
+        if (fullscreenCamId === camId) {
+          fsImg.src = nextUrl;
+        }
         if (prevUrl) {
           URL.revokeObjectURL(prevUrl);
         }

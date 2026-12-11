@@ -23,10 +23,12 @@ def test_web_ui_endpoints_and_recording_lifecycle(tmp_path: Path) -> None:
     app = create_app(cfg)
 
     with TestClient(app) as client:
-        # Index page loads
+        # Index page loads with fullscreen preview overlay
         resp = client.get("/")
         assert resp.status_code == 200
         assert "CamBridge" in resp.text
+        assert 'id="fs-overlay"' in resp.text
+        assert "openFullscreen(" in resp.text
 
         # Wait briefly for mock frames to flow
         time.sleep(0.25)
