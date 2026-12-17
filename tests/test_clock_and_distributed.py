@@ -257,3 +257,38 @@ def test_distributed_web_ui_with_orchestrator(tmp_path: Path) -> None:
     finally:
         remote_agent.stop()
         orchestrator.stop()
+
+
+def test_prefer_ipv4_endpoint_handles_mdns_ipv6_first(monkeypatch) -> None:
+    from cambridge.transport.zenoh_bus import _prefer_ipv4_endpoint
+
+    def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "macbook.local":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", port, 0, 26)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.42", port)),
+            ]
+        if host == "ipv4first.local":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.50", port)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::2", port, 0, 26)),
+            ]
+        if host == "ipv6only.local":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::3", port, 0, 26)),
+            ]
+        raise socket.gaierror("not found")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    assert _prefer_ipv4_endpoint("tcp/macbook.local:7447") == "tcp/192.168.1.42:7447"
+    assert (
+        _prefer_ipv4_endpoint("tcp/macbook.local:7447#iface=en0")
+        == "tcp/192.168.1.42:7447#iface=en0"
+    )
+    assert _prefer_ipv4_endpoint("tcp/ipv4first.local:7447") == "tcp/ipv4first.local:7447"
+    assert _prefer_ipv4_endpoint("tcp/ipv6only.local:7447") == "tcp/ipv6only.local:7447"
+    assert _prefer_ipv4_endpoint("tcp/192.168.1.42:7447") == "tcp/192.168.1.42:7447"
+    assert _prefer_ipv4_endpoint("tcp/[::1]:7447") == "tcp/[::1]:7447"
+    assert _prefer_ipv4_endpoint("tls/macbook.local:7447") == "tls/macbook.local:7447"
+    assert _prefer_ipv4_endpoint("tcp/missing.local:7447") == "tcp/missing.local:7447"

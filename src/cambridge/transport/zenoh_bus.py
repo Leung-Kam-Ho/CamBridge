@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import socket
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -12,6 +14,55 @@ import zenoh
 logger = logging.getLogger(__name__)
 
 ZenohMode = Literal["router", "peer", "client"]
+
+
+def _prefer_ipv4_endpoint(endpoint: str) -> str:
+    """Resolve tcp/udp hostname endpoints to IPv4 when IPv6 precedes IPv4.
+
+    On macOS, mDNS (.local) frequently returns an IPv6 link-local address
+    (fe80::...%en0) ahead of IPv4, causing Zenoh's TCP connector to time out
+    against IPv4-only routers (e.g. tcp/0.0.0.0:7447) without falling back.
+    """
+    proto, sep, rest = endpoint.partition("/")
+    if not sep or proto not in ("tcp", "udp"):
+        return endpoint
+
+    addr_part, hash_sep, metadata = rest.partition("#")
+    if addr_part.startswith("["):
+        return endpoint
+
+    host, colon, port_str = addr_part.rpartition(":")
+    if not colon or not host or not port_str.isdigit():
+        return endpoint
+
+    try:
+        ipaddress.ip_address(host)
+        return endpoint
+    except ValueError:
+        pass
+
+    socktype = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    try:
+        infos = socket.getaddrinfo(host, int(port_str), socket.AF_UNSPEC, socktype)
+    except OSError:
+        return endpoint
+
+    if not infos or infos[0][0] == socket.AF_INET:
+        return endpoint
+
+    for family, _stype, _proto, _canon, sockaddr in infos:
+        if family == socket.AF_INET:
+            ipv4 = sockaddr[0]
+            resolved = f"{proto}/{ipv4}:{port_str}{hash_sep}{metadata}"
+            logger.info(
+                "Resolved Zenoh endpoint %s -> %s (preferring IPv4 over %s)",
+                endpoint,
+                resolved,
+                infos[0][4][0],
+            )
+            return resolved
+
+    return endpoint
 
 
 class ZenohTopics:
@@ -76,14 +127,15 @@ class ZenohBus:
         )
         if self.listen:
             cfg.insert_json5("listen/endpoints", json.dumps(self.listen))
-        if self.connect:
-            cfg.insert_json5("connect/endpoints", json.dumps(self.connect))
+        resolved_connect = [_prefer_ipv4_endpoint(ep) for ep in self.connect]
+        if resolved_connect:
+            cfg.insert_json5("connect/endpoints", json.dumps(resolved_connect))
         self._session = zenoh.open(cfg)
         logger.info(
             "Opened Zenoh session (mode=%s, listen=%s, connect=%s)",
             self.mode,
             self.listen,
-            self.connect,
+            resolved_connect,
         )
 
     def _require_session(self) -> zenoh.Session:
