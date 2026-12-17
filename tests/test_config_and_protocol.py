@@ -76,3 +76,45 @@ def test_frame_packet_roundtrip() -> None:
         topic="/cam/cam_top/compressed",
     )
     assert decode_frame_packet(encode_frame_packet(frame_with_hw)) == frame_with_hw
+
+
+def test_load_config_applies_dotenv_and_env_storage_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CAMBRIDGE_STORAGE_DIR", raising=False)
+    monkeypatch.delenv("CAMBRIDGE_ROS2_STORAGE_DIR", raising=False)
+
+    cfg_dir = tmp_path / "configs"
+    cfg_dir.mkdir()
+    cfg_path = cfg_dir / "cambridge.yaml"
+    save_config(default_mock_config(num_cameras=2), cfg_path)
+
+    # .env in repo root (parent of configs/) overrides all storage dirs
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        '# comment\nexport CAMBRIDGE_STORAGE_DIR="/tmp/cambridge_ssd"\n',
+        encoding="utf-8",
+    )
+
+    loaded = load_config(cfg_path)
+    assert loaded.recording.output_dir == "/tmp/cambridge_ssd"
+    assert loaded.ros2.storage_dir == "/tmp/cambridge_ssd"
+    assert all(m.storage_dir == "/tmp/cambridge_ssd" for m in loaded.machines)
+
+    # Docker-style CAMBRIDGE_ROS2_STORAGE_DIR overrides only ros2.storage_dir
+    monkeypatch.setenv("CAMBRIDGE_ROS2_STORAGE_DIR", "/workspace/recordings")
+    loaded_docker = load_config(cfg_path)
+    assert loaded_docker.recording.output_dir == "/tmp/cambridge_ssd"
+    assert loaded_docker.ros2.storage_dir == "/workspace/recordings"
+
+    # Shell CAMBRIDGE_STORAGE_DIR takes precedence over .env
+    monkeypatch.setenv("CAMBRIDGE_STORAGE_DIR", "/tmp/shell_override")
+    loaded_shell = load_config(cfg_path)
+    assert loaded_shell.recording.output_dir == "/tmp/shell_override"
+    assert loaded_shell.machines[0].storage_dir == "/tmp/shell_override"
+    assert loaded_shell.ros2.storage_dir == "/workspace/recordings"
+
+    # apply_env_overrides=False preserves raw YAML values
+    loaded_raw = load_config(cfg_path, apply_env_overrides=False)
+    assert loaded_raw.recording.output_dir == "./recordings"
+    assert loaded_raw.ros2.storage_dir == "./recordings"

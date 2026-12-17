@@ -12,7 +12,8 @@ services:
       RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}
       CAMBRIDGE_CONFIG: ${CAMBRIDGE_CONFIG:-/workspace/configs/macos_ros2_docker.yaml}
       ZENOH_CONNECT: ${ZENOH_CONNECT:-tcp/host.docker.internal:7447}
+      CAMBRIDGE_ROS2_STORAGE_DIR: /workspace/recordings
     volumes:
       - ../configs:/workspace/configs:ro
-      - ../recordings:/workspace/recordings
+      - ${CAMBRIDGE_STORAGE_DIR:-../recordings}:/workspace/recordings
     restart: unless-stopped

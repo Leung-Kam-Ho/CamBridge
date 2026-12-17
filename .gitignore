@@ -13,5 +13,6 @@ recordings/
 *.mp4
 *.mkv
 *.jsonl
+.env
 configs/cambridge.yaml
 configs/pc2.yaml

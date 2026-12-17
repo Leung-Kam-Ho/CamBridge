@@ -87,13 +87,13 @@ On macOS, cameras capture natively on the host while ROS 2 runs in Docker and co
    ```
 3. **Start the ROS 2 bridge container** (defaults to ROS 2 Jazzy; set `ROS_DISTRO=humble` for Humble):
    ```bash
-   # macOS
+   # macOS (pass `--env-file .env` if using .env for CAMBRIDGE_STORAGE_DIR / ZENOH_CONNECT)
    CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
-     docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+     docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
 
    # Linux (host networking)
    CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
-     docker compose -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
+     docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
 
    # Optional: test without Docker using the built-in mock ROS 2 runtime
    uv run cambridge ros2-bridge -c configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
@@ -105,6 +105,11 @@ On macOS, cameras capture natively on the host while ROS 2 runs in Docker and co
    docker exec -it cambridge-ros2-bridge bash -c \
      "source /opt/ros/jazzy/setup.bash && ros2 topic list && ros2 topic hz /cam/cam_left/compressed"
    ```
+
+> [!CAUTION]
+> **Docker storage mount:** [docker/docker-compose.yml](docker/docker-compose.yml) bind-mounts `${CAMBRIDGE_STORAGE_DIR:-../recordings}` to `/workspace/recordings` and sets `CAMBRIDGE_ROS2_STORAGE_DIR=/workspace/recordings` inside the container so ROS 2 bags always land on the host.
+> - To record to an external SSD, set `CAMBRIDGE_STORAGE_DIR=/Volumes/ExternalSSD/recording` in `.env`, pass `--env-file .env` to `docker compose`, and allow `/Volumes` in **Docker Desktop → Settings → Resources → File Sharing**.
+> - If an older container previously recorded to an unmounted path, copy it out with `docker cp cambridge-ros2-bridge:<storage_dir> <host_dest>` **before** rebuilding or running `docker compose down`.
 
 <details>
 <summary><strong>Advanced: Connecting to an Existing ROS 2 Docker Stack & Custom Message Packages</strong></summary>
@@ -231,6 +236,7 @@ machines:
         calibration_file: configs/sample_calibration.yaml  # optional CameraInfo
 ```
 
+- **Storage via `.env`:** Copy [.env.example](.env.example) to `.env` and set `CAMBRIDGE_STORAGE_DIR=/path/to/recordings` to override `recording.output_dir`, `machines[*].storage_dir`, `ros2.storage_dir`, and the Docker volume mount in one place (precedence: CLI flags > shell env > `.env` > YAML).
 - **Persistent IDs:** Always use `AVCaptureDevice.uniqueID` on macOS or `/dev/v4l/by-id/...` on Linux. For 3+ identical Linux webcams sharing a serial, use `by_path_path` (`/dev/v4l/by-path/...`) from `uv run cambridge devices --json`.
 - **USB bandwidth:** Prefer `mjpeg` (~5–10 MB/s per 1080p@30fps camera), spread cameras across separate physical USB root hubs, and leave `watchdog.enabled: true` for automatic disconnect/stall recovery.
 - **Crash-safe rolling segments:** Set `recording.segment_duration_s: 60` (or `--segment-duration 60`) to periodically finalize `_seg0000.mcap`, `_seg0001.mcap`, etc.

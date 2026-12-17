@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -178,12 +179,98 @@ class CamBridgeConfig(BaseModel):
         return [c for m in self.machines for c in m.cameras if c.enabled]
 
 
-def load_config(path: str | Path) -> CamBridgeConfig:
-    """Load and validate a YAML configuration file."""
+def _parse_dotenv(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE entries from a .env file without mutating os.environ."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        values[key] = val
+    return values
+
+
+def _discover_dotenv(cfg_path: Path, env_file: str | Path | None) -> dict[str, str]:
+    if env_file is not None:
+        return _parse_dotenv(Path(env_file))
+    candidates = [
+        cfg_path.parent / ".env",
+        cfg_path.parent.parent / ".env",
+        Path.cwd() / ".env",
+    ]
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if candidate.is_file():
+            return _parse_dotenv(candidate)
+    return {}
+
+
+def load_config(
+    path: str | Path,
+    *,
+    env_file: str | Path | None = None,
+    apply_env_overrides: bool = True,
+) -> CamBridgeConfig:
+    """Load and validate a YAML configuration file, applying optional .env storage overrides.
+
+    Precedence (highest to lowest):
+      1. Process environment variables (`CAMBRIDGE_STORAGE_DIR`, `CAMBRIDGE_ROS2_STORAGE_DIR`)
+      2. `.env` file (beside config, repo root, or current working directory)
+      3. Values in the YAML file
+    """
     cfg_path = Path(path)
     with cfg_path.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
-    return CamBridgeConfig.model_validate(raw)
+    cfg = CamBridgeConfig.model_validate(raw)
+
+    if apply_env_overrides:
+        dotenv_vals = _discover_dotenv(cfg_path, env_file)
+
+        def _get_env(name: str) -> str | None:
+            val = os.environ.get(name)
+            if val is None:
+                val = dotenv_vals.get(name)
+            if val is None:
+                return None
+            stripped = val.strip()
+            return os.path.expanduser(stripped) if stripped else None
+
+        storage_dir = _get_env("CAMBRIDGE_STORAGE_DIR")
+        if storage_dir:
+            cfg.recording.output_dir = storage_dir
+            cfg.ros2.storage_dir = storage_dir
+            for machine in cfg.machines:
+                machine.storage_dir = storage_dir
+
+        ros2_storage_dir = _get_env("CAMBRIDGE_ROS2_STORAGE_DIR")
+        if ros2_storage_dir:
+            cfg.ros2.storage_dir = ros2_storage_dir
+
+    return cfg
 
 
 def save_config(config: CamBridgeConfig, path: str | Path) -> None:
