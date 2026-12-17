@@ -31,6 +31,7 @@ from cambridge.clock import read_chrony_tracking
 from cambridge.config import CamBridgeConfig
 from cambridge.protocol import CapturedFrame, decode_frame_packet
 from cambridge.recorder.ros2_metadata import write_ros2_bag_metadata
+from cambridge.storage import has_sufficient_space, read_storage_status
 from cambridge.transport import ZenohBus
 
 logger = logging.getLogger(__name__)
@@ -655,6 +656,9 @@ class ROS2BridgeAgent:
         self._session_mcaps: dict[str, list[Path]] = {}
         self._recording_session_id: str | None = None
         self._recording_started_mono = 0.0
+        self._storage_full = False
+        self._stop_reason: str | None = None
+        self._auto_stopped_summary: dict[str, object] | None = None
         self._chrony_cache: dict[str, object] = {"available": False}
         self._last_chrony_check = 0.0
         self._lock = threading.Lock()
@@ -715,16 +719,59 @@ class ROS2BridgeAgent:
             self._chrony_cache = read_chrony_tracking().to_dict()
         return self._chrony_cache
 
+    def _storage_dir(self) -> Path:
+        return Path(self.config.ros2.storage_dir or self.config.recording.output_dir)
+
+    def _check_storage_and_guard(self) -> dict[str, object]:
+        st = read_storage_status(
+            self._storage_dir(),
+            min_free_gb=self.config.recording.min_free_gb,
+            warn_free_gb=self.config.recording.warn_free_gb,
+        )
+        if (
+            self.config.recording.min_free_gb > 0
+            and st.available
+            and st.free_gb <= self.config.recording.min_free_gb
+        ):
+            with self._lock:
+                active_sid = self._recording_session_id
+                already_full = self._storage_full
+            if active_sid is not None and not already_full:
+                reason = (
+                    f"Storage full ({st.free_gb:.2f} GB free <= "
+                    f"{self.config.recording.min_free_gb:.1f} GB reserve) — "
+                    f"stopped recording on {self.bridge_id}"
+                )
+                logger.error("%s", reason)
+                summary = self.runtime.stop_bag_recording()
+                if summary:
+                    summary["storage_full"] = True
+                    summary["stop_reason"] = reason
+                    raw_paths = summary.get("mcap_paths") or (
+                        [summary["mcap_path"]] if summary.get("mcap_path") else []
+                    )
+                    paths = [Path(str(p)) for p in raw_paths]
+                    if paths:
+                        self._session_mcaps[str(summary["session_id"])] = paths
+                with self._lock:
+                    self._storage_full = True
+                    self._stop_reason = reason
+                    self._auto_stopped_summary = summary
+        return st.to_dict()
+
     def _heartbeat_loop(self) -> None:
         interval = self.config.transport.heartbeat_interval_s
         while not self._stop_event.is_set():
             try:
+                storage_dict = self._check_storage_and_guard()
                 topic_statuses = [s.to_dict() for s in self.runtime.get_topic_statuses()]
                 with self._lock:
                     active_sid = self._recording_session_id
+                    storage_full = self._storage_full
+                    stop_reason = self._stop_reason
                     elapsed = (
                         round(time.monotonic() - self._recording_started_mono, 2)
-                        if active_sid
+                        if active_sid and not storage_full
                         else 0.0
                     )
                     bridged = sorted(self._bridged_topics)
@@ -737,17 +784,20 @@ class ROS2BridgeAgent:
                     "os": f"{platform.system()} (ROS 2)",
                     "wall_ns": time.time_ns(),
                     "recording": {
-                        "active": active_sid is not None,
+                        "active": active_sid is not None and not storage_full,
                         "session_id": active_sid,
                         "elapsed_s": elapsed,
                         "frames_written": 0,
                         "frames_dropped": 0,
+                        "storage_full": storage_full,
+                        "stop_reason": stop_reason,
                     },
                     "cameras": [],
                     "ros2_topics": topic_statuses,
                     "bridged_cameras": bridged,
                     "bridged_frames": bridged_count,
                     "chrony": self._refresh_chrony(),
+                    "storage": storage_dict,
                 }
                 if self._hb_pub is not None:
                     self._hb_pub.put(json.dumps(payload).encode("utf-8"))
@@ -783,7 +833,22 @@ class ROS2BridgeAgent:
             }
 
         if action == "prepare":
-            storage_dir = Path(self.config.ros2.storage_dir or self.config.recording.output_dir)
+            storage_dir = self._storage_dir()
+            ok_space, st = has_sufficient_space(
+                storage_dir,
+                min_free_gb=self.config.recording.min_free_gb,
+                warn_free_gb=self.config.recording.warn_free_gb,
+            )
+            if not ok_space:
+                return {
+                    "ok": False,
+                    "storage_full": True,
+                    "machine_id": self.bridge_id,
+                    "error": (
+                        f"Insufficient disk space on {self.bridge_id} "
+                        f"({st.free_gb:.2f} GB free <= {self.config.recording.min_free_gb:.1f} GB)"
+                    ),
+                }
             storage_dir.mkdir(parents=True, exist_ok=True)
             return {
                 "ok": True,
@@ -794,8 +859,12 @@ class ROS2BridgeAgent:
 
         if action == "start":
             sid = str(req.get("session_id", f"ros2_{time.time_ns()}"))
-            storage_dir = Path(self.config.ros2.storage_dir or self.config.recording.output_dir)
+            storage_dir = self._storage_dir()
             topics = self._topics_to_record()
+            with self._lock:
+                self._storage_full = False
+                self._stop_reason = None
+                self._auto_stopped_summary = None
             self.runtime.start_bag_recording(
                 session_id=sid,
                 output_dir=storage_dir,
@@ -811,7 +880,13 @@ class ROS2BridgeAgent:
         if action == "stop":
             with self._lock:
                 self._recording_session_id = None
-            summary = self.runtime.stop_bag_recording()
+                saved_summary = self._auto_stopped_summary
+                self._auto_stopped_summary = None
+                self._storage_full = False
+                self._stop_reason = None
+            summary = (
+                saved_summary if saved_summary is not None else self.runtime.stop_bag_recording()
+            )
             if summary:
                 raw_paths = summary.get("mcap_paths") or (
                     [summary["mcap_path"]] if summary.get("mcap_path") else []

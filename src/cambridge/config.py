@@ -84,6 +84,20 @@ class RecordingConfig(BaseModel):
             "Omit or set null for a single continuous file."
         ),
     )
+    min_free_gb: float = Field(
+        default=2.0,
+        ge=0.0,
+        description=(
+            "Minimum free disk space reserve in GiB. When a machine drops below this threshold "
+            "during recording, it cleanly finalizes its active segment and stops recording on "
+            "that machine only (other machines keep recording). Set 0 to disable."
+        ),
+    )
+    warn_free_gb: float = Field(
+        default=20.0,
+        ge=0.0,
+        description="Free disk space threshold in GiB for showing a yellow storage warning.",
+    )
 
 
 class ROS2Config(BaseModel):

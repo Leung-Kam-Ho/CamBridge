@@ -14,6 +14,7 @@ from cambridge.config import CamBridgeConfig, CameraConfig, MachineConfig, Recor
 from cambridge.protocol import CameraStats, CapturedFrame
 from cambridge.recorder import SessionRecorder, SessionSummary
 from cambridge.recorder.session import make_session_id
+from cambridge.storage import has_sufficient_space, read_storage_status
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +222,8 @@ class LocalAgent:
         self._on_frame_hook = on_frame_hook
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
+        self._storage_cache: dict[str, object] | None = None
+        self._last_storage_check = 0.0
 
         for cam_cfg in self.machine.cameras:
             if cam_cfg.enabled:
@@ -295,9 +298,9 @@ class LocalAgent:
 
     def _dispatch_frame(self, frame: CapturedFrame) -> None:
         recorder = self._recorder
-        if recorder is not None:
+        if recorder is not None and not recorder.storage_full:
             ok = recorder.submit(frame)
-            if not ok:
+            if not ok and not recorder.storage_full:
                 runner = self._runners.get(frame.camera_id)
                 if runner is not None:
                     runner.record_drop()
@@ -306,6 +309,25 @@ class LocalAgent:
                 self._on_frame_hook(frame)
             except Exception:
                 logger.exception("Error in LocalAgent frame hook")
+
+    def _storage_dir(self) -> str:
+        return self.machine.storage_dir or self.config.recording.output_dir
+
+    def _read_storage(self, *, force: bool = False) -> dict[str, object]:
+        now = time.monotonic()
+        if not force and self._storage_cache is not None and (now - self._last_storage_check) < 1.0:
+            return self._storage_cache
+        recorder = self._recorder
+        rate = recorder.write_bytes_per_s if (recorder is not None and recorder.is_active) else 0.0
+        st = read_storage_status(
+            self._storage_dir(),
+            min_free_gb=self.config.recording.min_free_gb,
+            warn_free_gb=self.config.recording.warn_free_gb,
+            write_bytes_per_s=rate,
+        ).to_dict()
+        self._storage_cache = st
+        self._last_storage_check = now
+        return st
 
     def start_recording(
         self,
@@ -320,6 +342,19 @@ class LocalAgent:
             if self._recorder is not None:
                 return self._recorder.session_id
 
+            output_dir = self._storage_dir()
+            ok_space, st = has_sufficient_space(
+                output_dir,
+                min_free_gb=self.config.recording.min_free_gb,
+                warn_free_gb=self.config.recording.warn_free_gb,
+            )
+            if not ok_space:
+                raise RuntimeError(
+                    f"Insufficient disk space on {self.machine.id} "
+                    f"({st.free_gb:.2f} GB free <= {self.config.recording.min_free_gb:.1f} GB "
+                    f"reserve at '{output_dir}')."
+                )
+
             sid = session_id or make_session_id(self.config.session_prefix)
             if segment_duration_s is None:
                 seg_dur = self.config.recording.segment_duration_s
@@ -330,11 +365,13 @@ class LocalAgent:
 
             rec_cfg = RecordingConfig(
                 mode=self.config.recording.mode,
-                output_dir=self.machine.storage_dir or self.config.recording.output_dir,
+                output_dir=output_dir,
                 write_mcap=(self.config.recording.write_mcap if write_mcap is None else write_mcap),
                 write_mp4=self.config.recording.write_mp4 if write_mp4 is None else write_mp4,
                 mcap_compression=self.config.recording.mcap_compression,
                 segment_duration_s=seg_dur,
+                min_free_gb=self.config.recording.min_free_gb,
+                warn_free_gb=self.config.recording.warn_free_gb,
             )
             fps_map = {cid: r.config.fps for cid, r in self._runners.items()}
             self._recorder = SessionRecorder(
@@ -368,12 +405,22 @@ class LocalAgent:
     def get_snapshot(self) -> dict[str, object]:
         """Return full JSON-serializable telemetry snapshot for the Web UI / API."""
         recorder = self._recorder
-        is_rec = recorder is not None
+        is_rec = recorder is not None and recorder.is_active
+        storage_full = bool(recorder is not None and recorder.storage_full)
+        stop_reason = recorder.stop_reason if recorder is not None else None
         cameras = [r.get_stats(is_recording=is_rec).to_dict() for r in self._runners.values()]
+        need_refresh = storage_full and (
+            self._storage_cache is None or self._storage_cache.get("status") != "critical"
+        )
+        storage = dict(self._read_storage(force=need_refresh))
+        if storage_full:
+            storage["status"] = "critical"
+        alerts = [stop_reason] if stop_reason else []
         return {
             "machine_id": self.machine.id,
             "host": self.machine.host,
             "mode": self.config.recording.mode,
+            "storage": {**storage, "alerts": alerts},
             "clock": {
                 "wall_ns": time.time_ns(),
                 "offset_ms": 0.0,
@@ -392,9 +439,11 @@ class LocalAgent:
                     if recorder
                     else self.config.recording.segment_duration_s
                 ),
-                "output_dir": self.machine.storage_dir or self.config.recording.output_dir,
+                "output_dir": self._storage_dir(),
                 "write_mcap": self.config.recording.write_mcap,
                 "write_mp4": self.config.recording.write_mp4,
+                "storage_full": storage_full,
+                "stop_reason": stop_reason,
             },
             "ros2": {
                 "enabled": self.config.ros2.enabled,

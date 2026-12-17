@@ -87,7 +87,7 @@ class CamBridgeTUI(App[None]):
 
     def on_mount(self) -> None:
         m_tbl = self.query_one("#machines-table", DataTable)
-        m_tbl.add_columns("Machine", "Role", "OS", "Status", "Clock Skew", "RTT")
+        m_tbl.add_columns("Machine", "Role", "OS", "Status", "Clock Skew", "RTT", "Storage")
 
         c_tbl = self.query_one("#cameras-table", DataTable)
         c_tbl.add_columns(
@@ -158,9 +158,24 @@ class CamBridgeTUI(App[None]):
         else:
             rec_txt = "[green]IDLE[/green] — press [bold]r[/bold] to start synchronized recording"
 
+        st = snap.get("storage") or {}
+        st_color = (
+            "red"
+            if st.get("status") == "critical" or st.get("alerts")
+            else "yellow"
+            if st.get("status") == "warn"
+            else "green"
+        )
+        disk_txt = (
+            f"[{st_color}]{float(st.get('free_gb', 0.0)):.1f} GB free[/{st_color}]"
+            if st.get("available")
+            else "-"
+        )
+
         banner.update(
             f"[bold]Mode:[/bold] {mode}   |   "
-            f"[bold]Clock:[/bold] [{clk_color}]{skew:+.2f} ms[/{clk_color}]   |   {rec_txt}"
+            f"[bold]Clock:[/bold] [{clk_color}]{skew:+.2f} ms[/{clk_color}]   |   "
+            f"[bold]Disk:[/bold] {disk_txt}   |   {rec_txt}"
         )
 
         # Machines table
@@ -174,10 +189,22 @@ class CamBridgeTUI(App[None]):
                 "online": True,
                 "clock_offset_ms": skew,
                 "rtt_ms": 0.0,
+                "storage": st,
+                "storage_full": bool(rec.get("storage_full", False)),
             }
         ]
         for m in machines:
             online = bool(m.get("online", True))
+            m_st = m.get("storage") if isinstance(m.get("storage"), dict) else None
+            if not online or not m_st or not m_st.get("available"):
+                st_cell = "-"
+            elif m.get("storage_full"):
+                st_cell = f"FULL ({float(m_st.get('free_gb', 0.0)):.1f} GB)"
+            else:
+                st_cell = (
+                    f"{float(m_st.get('free_gb', 0.0)):.1f} GB "
+                    f"({float(m_st.get('used_pct', 0.0)):.0f}%)"
+                )
             m_tbl.add_row(
                 str(m.get("id", "-")),
                 str(m.get("role", "camera")),
@@ -185,6 +212,7 @@ class CamBridgeTUI(App[None]):
                 "online" if online else "offline",
                 f"{float(m.get('clock_offset_ms', 0.0)):+.2f} ms" if online else "-",
                 f"{float(m.get('rtt_ms', 0.0)):.2f} ms" if online else "-",
+                st_cell,
             )
 
         # Cameras table
@@ -219,8 +247,12 @@ class CamBridgeTUI(App[None]):
             else:
                 r_tbl.add_row(str(t), "-", "0", "0.0 Hz", "waiting")
 
+        alerts = st.get("alerts") or []
         recent = snap.get("recent_sessions") or []
-        if recent:
+        if alerts:
+            msg = "; ".join(str(a) for a in alerts)
+            self.query_one("#last-msg", Static).update(f"[bold red]⚠ {msg}[/bold red]")
+        elif recent:
             last = recent[0]
             self.query_one("#last-msg", Static).update(
                 f"Last session: {last.get('session_id')} — "

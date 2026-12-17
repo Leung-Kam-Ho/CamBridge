@@ -14,6 +14,7 @@ from cambridge.clock import read_chrony_tracking
 from cambridge.config import CamBridgeConfig
 from cambridge.controller.local_agent import LocalAgent
 from cambridge.protocol import CapturedFrame, encode_frame_packet
+from cambridge.storage import has_sufficient_space
 from cambridge.transport import ZenohBus
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,7 @@ class DistributedAgent:
                     "recording": snap["recording"],
                     "cameras": snap["cameras"],
                     "chrony": self._refresh_chrony(),
+                    "storage": snap["storage"],
                 }
                 if self._heartbeat_pub is not None:
                     self._heartbeat_pub.put(json.dumps(payload).encode("utf-8"))
@@ -191,6 +193,21 @@ class DistributedAgent:
 
         if action == "prepare":
             storage_dir = Path(self.machine.storage_dir or self.config.recording.output_dir)
+            ok_space, st = has_sufficient_space(
+                storage_dir,
+                min_free_gb=self.config.recording.min_free_gb,
+                warn_free_gb=self.config.recording.warn_free_gb,
+            )
+            if not ok_space:
+                return {
+                    "ok": False,
+                    "storage_full": True,
+                    "machine_id": self.machine_id,
+                    "error": (
+                        f"Insufficient disk space on {self.machine_id} "
+                        f"({st.free_gb:.2f} GB free <= {self.config.recording.min_free_gb:.1f} GB)"
+                    ),
+                }
             storage_dir.mkdir(parents=True, exist_ok=True)
             return {
                 "ok": True,

@@ -110,6 +110,19 @@
       font-size: 0.84rem;
     }
     .merge-banner.visible { display: flex; }
+    .storage-alert-banner {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      background: rgba(127, 29, 29, 0.35);
+      border: 1px solid rgba(239, 68, 68, 0.7);
+      border-radius: 10px;
+      color: #fecaca;
+      font-size: 0.84rem;
+    }
+    .storage-alert-banner.visible { display: flex; }
     .merge-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .progress-track {
       width: 100%;
@@ -317,6 +330,7 @@
       <span>CamBridge</span>
       <span class="pill" id="machine-pill"><span class="dot ok"></span><span id="machine-id">connecting...</span></span>
       <span class="pill" id="clock-pill"><span class="dot ok" id="clock-dot"></span><span id="clock-info">Clock: 0.0 ms</span></span>
+      <span class="pill" id="storage-pill" title="Lowest free disk space across online machines"><span class="dot ok" id="storage-dot"></span><span id="storage-info">Disk: -</span></span>
       <span class="pill" id="rec-pill"><span class="dot" id="rec-dot"></span><span id="rec-status">Idle</span></span>
     </div>
 
@@ -337,6 +351,7 @@
 
   <main>
     <section class="machines-bar" id="machines-bar"></section>
+    <section class="storage-alert-banner" id="storage-alert-banner"></section>
     <section class="merge-banner" id="merge-banner">
       <div class="merge-top">
         <strong id="merge-detail">Merging MCAP segments...</strong>
@@ -552,12 +567,62 @@
       }
     }
 
+    function formatStorageGb(gb) {
+      const n = Number(gb || 0);
+      if (n >= 1024) return `${(n / 1024).toFixed(2)} TB`;
+      return `${n.toFixed(1)} GB`;
+    }
+
+    function formatEta(seconds) {
+      if (seconds === null || seconds === undefined || !isFinite(seconds)) return "";
+      const s = Math.max(0, Math.round(Number(seconds)));
+      if (s < 60) return `~${s}s left`;
+      const m = Math.floor(s / 60);
+      if (m < 60) return `~${m}m left`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return rm > 0 ? `~${h}h ${rm}m left` : `~${h}h left`;
+    }
+
+    function storageDotClass(status, storageFull) {
+      if (storageFull || status === "critical") return "err";
+      if (status === "warn") return "warn";
+      if (status === "ok") return "ok";
+      return "";
+    }
+
     function applySnapshot(data) {
       document.getElementById("machine-id").textContent = `${data.machine_id} (${data.mode})`;
       document.getElementById("clock-info").textContent = `Clock: ${data.clock.offset_ms.toFixed(2)} ms`;
       const clockDot = document.getElementById("clock-dot");
       if (clockDot) {
         clockDot.className = "dot " + (data.clock.status === "error" ? "err" : data.clock.status === "warn" ? "warn" : "ok");
+      }
+
+      const st = data.storage || {};
+      const stDot = document.getElementById("storage-dot");
+      const stInfo = document.getElementById("storage-info");
+      if (stDot && stInfo) {
+        if (st.available) {
+          stDot.className = "dot " + storageDotClass(st.status, (st.alerts || []).length > 0);
+          const etaTxt = formatEta(st.eta_seconds);
+          stInfo.textContent = `Disk: ${formatStorageGb(st.free_gb)} free${etaTxt ? " · " + etaTxt : ""}`;
+        } else {
+          stDot.className = "dot";
+          stInfo.textContent = "Disk: -";
+        }
+      }
+
+      const alertBanner = document.getElementById("storage-alert-banner");
+      const alerts = (st.alerts || []).filter(Boolean);
+      if (alertBanner) {
+        if (alerts.length > 0) {
+          alertBanner.classList.add("visible");
+          alertBanner.innerHTML = alerts.map(msg => `<div><strong>⚠</strong> ${msg}</div>`).join("");
+        } else {
+          alertBanner.classList.remove("visible");
+          alertBanner.innerHTML = "";
+        }
       }
 
       const machinesBar = document.getElementById("machines-bar");
@@ -568,12 +633,23 @@
           const clkCls = m.clock_status === "error" ? "err" : m.clock_status === "warn" ? "warn" : m.online ? "ok" : "";
           const offsetTxt = m.online ? `skew ${Number(m.clock_offset_ms || 0).toFixed(2)}ms · rtt ${Number(m.rtt_ms || 0).toFixed(2)}ms` : "offline";
           const roleMeta = m.role === "ros2" ? "ROS 2 Bridge" : `${m.camera_count} cams`;
+          let storagePill = "";
+          if (m.online && m.storage && m.storage.available) {
+            const sCls = storageDotClass(m.storage.status, m.storage_full);
+            const sEta = formatEta(m.storage.eta_seconds);
+            const sTxt = m.storage_full
+              ? `FULL (${formatStorageGb(m.storage.free_gb)}) · stopped`
+              : `${formatStorageGb(m.storage.free_gb)} free (${Number(m.storage.used_pct || 0).toFixed(0)}% used)${sEta ? " · " + sEta : ""}`;
+            const sTitle = m.storage.path ? ` title="${m.storage.path}"` : "";
+            storagePill = `<span class="pill"${sTitle}><span class="dot ${sCls}"></span>${sTxt}</span>`;
+          }
           return `
             <div class="machine-chip">
               <span class="dot ${onlineCls}"></span>
               <strong>${m.id}</strong>
               <span class="meta">${m.os} · ${roleMeta}</span>
               <span class="pill"><span class="dot ${clkCls}"></span>${offsetTxt}</span>
+              ${storagePill}
             </div>
           `;
         }).join("");

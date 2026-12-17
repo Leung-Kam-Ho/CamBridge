@@ -292,3 +292,148 @@ def test_prefer_ipv4_endpoint_handles_mdns_ipv6_first(monkeypatch) -> None:
     assert _prefer_ipv4_endpoint("tcp/[::1]:7447") == "tcp/[::1]:7447"
     assert _prefer_ipv4_endpoint("tls/macbook.local:7447") == "tls/macbook.local:7447"
     assert _prefer_ipv4_endpoint("tcp/missing.local:7447") == "tcp/missing.local:7447"
+
+
+def test_storage_status_classification_and_eta(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    from collections import namedtuple
+
+    from cambridge.storage import read_storage_status
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    gib = 1024**3
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100 * gib, 50 * gib, 50 * gib))
+    st_ok = read_storage_status(
+        tmp_path / "nonexistent_subdir",
+        min_free_gb=2.0,
+        warn_free_gb=20.0,
+        write_bytes_per_s=10 * 1024 * 1024,
+    )
+    assert st_ok.available is True
+    assert st_ok.status == "ok"
+    assert st_ok.free_gb == 50.0
+    assert st_ok.eta_seconds is not None and st_ok.eta_seconds > 4000
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100 * gib, 90 * gib, 10 * gib))
+    st_warn = read_storage_status(tmp_path, min_free_gb=2.0, warn_free_gb=20.0)
+    assert st_warn.status == "warn"
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100 * gib, 99 * gib, 1 * gib))
+    st_crit = read_storage_status(tmp_path, min_free_gb=2.0, warn_free_gb=20.0)
+    assert st_crit.status == "critical"
+
+
+def test_low_disk_auto_stops_only_full_machine_not_both(tmp_path: Path, monkeypatch) -> None:
+    """When pc2 runs out of storage mid-recording, only pc2 cleanly stops; pc1 keeps recording."""
+    import shutil
+    from collections import namedtuple
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    gib = 1024**3
+    pc2_dir = (tmp_path / "pc2_store").resolve()
+    pc2_full = {"flag": False}
+
+    def fake_disk_usage(path: Path):
+        resolved = Path(path).resolve()
+        if str(resolved).startswith(str(pc2_dir)) and pc2_full["flag"]:
+            return Usage(100 * gib, 99 * gib, 1 * gib)
+        return Usage(100 * gib, 20 * gib, 80 * gib)
+
+    monkeypatch.setattr(shutil, "disk_usage", fake_disk_usage)
+
+    port = _free_tcp_port()
+    cfg = _make_two_pc_config(tmp_path, port)
+    cfg.recording.min_free_gb = 2.0
+    cfg.recording.warn_free_gb = 20.0
+    endpoint = f"tcp/127.0.0.1:{port}"
+
+    orchestrator = MultiHostOrchestrator(
+        config=cfg,
+        listen=[endpoint],
+        local_machine_id="pc1",
+    )
+    remote_agent = DistributedAgent(config=cfg, machine_id="pc2", connect=[endpoint])
+    orchestrator.start()
+    remote_agent.start()
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if set(orchestrator.online_machine_ids()) == {"pc1", "pc2"}:
+                break
+            time.sleep(0.1)
+        assert set(orchestrator.online_machine_ids()) == {"pc1", "pc2"}
+
+        # Start recording on both machines
+        orchestrator.start_recording(session_id="disk_guard_test")
+        # Speed up storage check interval on both recorders for fast deterministic testing
+        assert orchestrator._local_agent is not None
+        assert orchestrator._local_agent.local_agent._recorder is not None
+        assert remote_agent.local_agent._recorder is not None
+        orchestrator._local_agent.local_agent._recorder._storage_check_interval_s = 0.05
+        remote_agent.local_agent._recorder._storage_check_interval_s = 0.05
+
+        time.sleep(0.35)
+        # Simulate pc2's SSD running out of space mid-recording
+        pc2_full["flag"] = True
+
+        # Wait for pc2 to auto-stop while pc1 stays active
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if remote_agent.local_agent._recorder.storage_full:
+                break
+            time.sleep(0.05)
+
+        assert remote_agent.local_agent._recorder.storage_full is True
+        assert remote_agent.local_agent._recorder.is_active is False
+        assert orchestrator._local_agent.local_agent._recorder.storage_full is False
+        assert orchestrator._local_agent.local_agent._recorder.is_active is True
+
+        # Let pc1 continue recording more frames after pc2 auto-stopped
+        pc1_frames_before = orchestrator._local_agent.local_agent._recorder.frames_written
+        pc2_frames_at_stop = remote_agent.local_agent._recorder.frames_written
+        time.sleep(0.4)
+        assert orchestrator._local_agent.local_agent._recorder.frames_written > pc1_frames_before
+        assert remote_agent.local_agent._recorder.frames_written == pc2_frames_at_stop
+
+        # Wait for orchestrator snapshot to reflect pc2's storage_full heartbeat
+        snap = orchestrator.get_snapshot()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            snap = orchestrator.get_snapshot()
+            if snap["storage"]["status"] == "critical" and snap["storage"]["alerts"]:
+                break
+            time.sleep(0.05)
+        assert snap["storage"]["status"] == "critical"
+        assert len(snap["storage"]["alerts"]) == 1
+        by_id = {m["id"]: m for m in snap["machines"]}
+        assert by_id["pc2"]["storage_full"] is True
+        assert by_id["pc2"]["recording_active"] is False
+        assert by_id["pc1"]["storage_full"] is False
+        assert by_id["pc1"]["recording_active"] is True
+
+        # Stopping now cleanly returns both pc1's full recording and pc2's finalized pre-cutoff MCAP
+        summary = orchestrator.stop_recording()
+        assert summary is not None
+        assert summary["machines"]["pc2"]["storage_full"] is True
+        assert summary["machines"]["pc1"]["storage_full"] is False
+        pc1_written = summary["machines"]["pc1"]["frames_written"]
+        pc2_written = summary["machines"]["pc2"]["frames_written"]
+        assert pc1_written > pc2_written
+        merged = Path(str(summary["mcap_path"]))
+        assert merged.exists()
+        with merged.open("rb") as f:
+            st = make_reader(f).get_summary().statistics
+            assert st.message_count == summary["frames_written"]
+
+        # Starting a new recording while pc2 is STILL full skips pc2 and records on pc1 only
+        orchestrator.start_recording(session_id="pc1_only_when_pc2_full")
+        time.sleep(0.3)
+        summary2 = orchestrator.stop_recording()
+        assert summary2 is not None
+        assert "pc1" in summary2["machines"]
+        assert "pc2" not in summary2["machines"]
+        assert summary2["machines"]["pc1"]["frames_written"] > 0
+    finally:
+        remote_agent.stop()
+        orchestrator.stop()

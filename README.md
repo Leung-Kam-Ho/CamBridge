@@ -263,6 +263,7 @@ CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml
 - **Persistent IDs:** Always use `AVCaptureDevice.uniqueID` on macOS or `/dev/v4l/by-id/...` on Linux. For 3+ identical Linux webcams sharing a serial, use `by_path_path` (`/dev/v4l/by-path/...`) from `uv run cambridge devices --json`.
 - **USB bandwidth:** Prefer `mjpeg` (~5–10 MB/s per 1080p@30fps camera), spread cameras across separate physical USB root hubs, and leave `watchdog.enabled: true` for automatic disconnect/stall recovery.
 - **Crash-safe rolling segments:** Set `recording.segment_duration_s: 60` (or `--segment-duration 60`) to periodically finalize `_seg0000.mcap`, `_seg0001.mcap`, etc.
+- **Storage monitor & per-machine auto-stop:** The Web UI and TUI show live per-machine free disk space, usage %, and remaining-time ETA (yellow at `recording.warn_free_gb: 20`, red at `recording.min_free_gb: 2`). If a drive hits `min_free_gb` during recording, **only that machine** cleanly finalizes its active segment and stops—other machines keep recording uninterrupted (set `min_free_gb: 0` to disable).
 
 <details>
 <summary><strong>Clock Synchronization Across Machines (Chrony)</strong></summary>

@@ -69,6 +69,7 @@ class _MachineRecord:
     bridged_frames: int = 0
     clock: ClockHealth | None = None
     chrony: dict[str, object] | None = None
+    storage: dict[str, object] | None = None
 
 
 class MultiHostOrchestrator:
@@ -180,6 +181,8 @@ class MultiHostOrchestrator:
             rec.bridged_cameras = data.get("bridged_cameras", [])
             rec.bridged_frames = int(data.get("bridged_frames", 0))
             rec.chrony = data.get("chrony")
+            if isinstance(data.get("storage"), dict):
+                rec.storage = data["storage"]
             for cam in rec.cameras:
                 cid = str(cam["camera_id"])
                 if cid not in self._previews:
@@ -274,7 +277,11 @@ class MultiHostOrchestrator:
 
         sid = session_id or make_session_id(self.config.session_prefix)
 
-        # Phase A: Prepare all online agents in parallel
+        # Phase A: Prepare all online agents in parallel.
+        # If one machine is already out of disk space, skip only that machine so healthy
+        # machines still record.
+        ready_participants: list[str] = []
+        skipped_full_errors: list[str] = []
         with ThreadPoolExecutor(max_workers=len(participants)) as pool:
             prep_futures = {
                 mid: pool.submit(
@@ -287,8 +294,21 @@ class MultiHostOrchestrator:
             }
             for mid, fut in prep_futures.items():
                 resp = fut.result()
-                if not resp.get("ok"):
+                if resp.get("ok"):
+                    ready_participants.append(mid)
+                elif resp.get("storage_full"):
+                    err = str(resp.get("error", f"Storage full on {mid}"))
+                    logger.warning("Skipping '%s' for session '%s': %s", mid, sid, err)
+                    skipped_full_errors.append(err)
+                else:
                     raise RuntimeError(f"Agent '{mid}' failed prepare: {resp}")
+
+        if not ready_participants:
+            raise RuntimeError(
+                "Cannot start recording — all online machines are out of disk space: "
+                + "; ".join(skipped_full_errors)
+            )
+        participants = ready_participants
 
         # Snapshot current clock offsets before start
         offsets_ns: dict[str, int] = {}
@@ -577,6 +597,10 @@ class MultiHostOrchestrator:
             cameras_out: list[dict[str, object]] = []
             worst_offset_ms = 0.0
             worst_clock_status = "ok"
+            worst_storage_status = "ok"
+            min_free_gb: float | None = None
+            min_eta_s: float | None = None
+            storage_alerts: list[str] = []
             total_rec_frames = 0
             total_rec_dropped = 0
             max_segments_saved = 0
@@ -599,12 +623,36 @@ class MultiHostOrchestrator:
                     elif rec.clock.status == "warn" and worst_clock_status != "error":
                         worst_clock_status = "warn"
 
-                if online and isinstance(rec.recording, dict) and rec.recording.get("active"):
-                    total_rec_frames += int(rec.recording.get("frames_written", 0))
-                    total_rec_dropped += int(rec.recording.get("frames_dropped", 0))
+                rec_dict = rec.recording if isinstance(rec.recording, dict) else {}
+                rec_active = bool(rec_dict.get("active"))
+                rec_storage_full = bool(rec_dict.get("storage_full"))
+                rec_stop_reason = rec_dict.get("stop_reason")
+                if online and (rec_active or rec_storage_full):
+                    total_rec_frames += int(rec_dict.get("frames_written", 0))
+                    total_rec_dropped += int(rec_dict.get("frames_dropped", 0))
                     max_segments_saved = max(
-                        max_segments_saved, int(rec.recording.get("segments_saved", 0))
+                        max_segments_saved, int(rec_dict.get("segments_saved", 0))
                     )
+                if online and rec_storage_full:
+                    storage_alerts.append(
+                        str(rec_stop_reason or f"Storage full — stopped recording on {mid}")
+                    )
+
+                st_dict = rec.storage if isinstance(rec.storage, dict) else None
+                if online and st_dict and st_dict.get("available"):
+                    st_level = str(st_dict.get("status", "ok"))
+                    if st_level == "critical":
+                        worst_storage_status = "critical"
+                    elif st_level == "warn" and worst_storage_status != "critical":
+                        worst_storage_status = "warn"
+                    free_val = float(st_dict.get("free_gb", 0.0))
+                    if min_free_gb is None or free_val < min_free_gb:
+                        min_free_gb = free_val
+                    eta_val = st_dict.get("eta_seconds")
+                    if eta_val is not None:
+                        eta_f = float(eta_val)
+                        if min_eta_s is None or eta_f < min_eta_s:
+                            min_eta_s = eta_f
 
                 machines_out.append(
                     {
@@ -618,6 +666,10 @@ class MultiHostOrchestrator:
                         "rtt_ms": clk.get("rtt_ms", 0.0),
                         "clock_status": clk.get("status", "unknown"),
                         "chrony": rec.chrony,
+                        "storage": st_dict,
+                        "recording_active": rec_active if online else False,
+                        "storage_full": rec_storage_full if online else False,
+                        "stop_reason": rec_stop_reason if online else None,
                     }
                 )
                 if online:
@@ -680,6 +732,13 @@ class MultiHostOrchestrator:
                 "host": self._listen[0],
                 "mode": self.config.recording.mode,
                 "machines": machines_out,
+                "storage": {
+                    "available": min_free_gb is not None,
+                    "free_gb": round(min_free_gb, 2) if min_free_gb is not None else 0.0,
+                    "status": worst_storage_status if min_free_gb is not None else "unknown",
+                    "eta_seconds": round(min_eta_s, 1) if min_eta_s is not None else None,
+                    "alerts": storage_alerts,
+                },
                 "clock": {
                     "wall_ns": time.time_ns(),
                     "offset_ms": round(worst_offset_ms, 3),
