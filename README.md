@@ -148,6 +148,47 @@ To record specific topics from an existing robot Docker Compose stack (e.g., `cl
 
 </details>
 
+<details>
+<summary><strong>Advanced: Installing CamBridge into Another <code>uv</code> + Robot Docker Project</strong></summary>
+
+Instead of running CamBridge from a separate repo with an `external` Docker network, you can install it directly into your robot project (Python 3.11–3.13):
+
+```bash
+# From GitHub (works on any machine):
+uv add git+https://github.com/Leung-Kam-Ho/CamBridge.git
+
+# Pull newer commits from main later (`uv sync` alone stays pinned to uv.lock):
+uv sync --upgrade-package cambridge
+
+# Or local editable install on the same machine (picks up edits immediately):
+uv add --editable /path/to/CamBridge
+```
+
+Then add `cambridge-ros2-bridge` directly to your robot's own `docker-compose.yml` (it automatically shares your robot stack's network, `ROS_DOMAIN_ID`, and `RMW_IMPLEMENTATION`—no `docker-compose.clp.yml` override needed):
+
+```yaml
+services:
+  cambridge-ros2-bridge:
+    image: cambridge-ros2:jazzy  # or build FROM your robot image to include custom_interfaces
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
+      CAMBRIDGE_CONFIG: /workspace/configs/cambridge.yaml
+      ZENOH_CONNECT: ${ZENOH_CONNECT:-tcp/host.docker.internal:7447}
+      CAMBRIDGE_ROS2_STORAGE_DIR: /workspace/recordings
+    volumes:
+      - ./configs:/workspace/configs:ro
+      - ${CAMBRIDGE_STORAGE_DIR:-./recordings}:/workspace/recordings
+    restart: unless-stopped
+```
+
+Building the bridge service `FROM` your robot's ROS 2 image (installing CamBridge with `uv pip install git+https://github.com/Leung-Kam-Ho/CamBridge.git`) automatically exposes your custom ROS 2 message interfaces for live Hz monitoring too.
+
+</details>
+
 ---
 
 ## Post-Processing
