@@ -1,3 +1,12 @@
+# Example override: connects CamBridge's ROS 2 bridge to an existing external ROS 2 Docker stack.
+# Named `.clp` after the CLP Inspection Robot project, which originally motivated CamBridge
+# to solve synchronized 6-camera + ROS 2 topic recording across multiple machines.
+# Copy and adjust `RMW_IMPLEMENTATION`, `ROS_DOMAIN_ID`, and the external network `name`
+# (check with `docker network ls`) to match your own robot stack.
+# Usage:
+#   docker compose --env-file .env \
+#     -f docker/docker-compose.yml -f docker/docker-compose.macos.yml -f docker/docker-compose.clp.yml up --build
+
 services:
   ros2-bridge:
     environment:
