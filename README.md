@@ -7,7 +7,7 @@ Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchr
 - **ROS 2 & Docker ready:** Republishes cameras as `sensor_msgs/msg/CompressedImage` (+ optional `CameraInfo`) with original capture timestamps and records ROS 2 topics into the same `.mcap` + `metadata.yaml`.
 - **Resilient & inspectable:** Rolling segment auto-save, truncated MCAP recovery (`cambridge clean`), parallel MCAP merging, multi-camera `.mp4` grid export with ROS 2 HUD, Web UI, and Textual TUI.
 
-**Contents:** [Quick Start](#quick-start) · [Workflows](#workflows) · [Post-Processing](#post-processing) · [Configuration & Sync](#configuration--sync) · [CLI Reference](#cli-reference) · [Development](#development)
+**Contents:** [Quick Start](#quick-start) · [Workflows](#workflows) · [Post-Processing](#post-processing) · [Processing & Inference](#processing--inference) · [Configuration & Sync](#configuration--sync) · [CLI Reference](#cli-reference) · [Development](#development)
 
 ---
 
@@ -216,6 +216,140 @@ ros2 bag play recordings/<session_id>
 ```
 
 You can also drag any `.mcap` directly into **Foxglove Studio** or **Rerun** for synchronized playback.
+
+---
+
+## Processing & Inference
+
+Keep `pixel_format: mjpeg` for live CV/ML processing—each frame is an independent JPEG that decodes cleanly with OpenCV, Pillow, `cv_bridge`, or `coremltools` (unlike `h264`, which requires a stateful decoder).
+
+| Option | Where It Runs | Best For |
+| :--- | :--- | :--- |
+| **ROS 2 `CompressedImage`** | Linux / Docker ROS 2 node | Standard ROS 2 CV pipelines (`cv2.imdecode` / `image_transport`) |
+| **Native Zenoh (`ZenohBus`)** | macOS (Apple Silicon ANE/GPU) | Lowest-latency live CoreML inference across all cameras without Docker |
+| **HTTP Snapshot API** | macOS / any LAN host | Quick prototyping or low-FPS polling (`/api/cameras/<id>/snapshot.jpg`) |
+| **Offline MCAP Reader** | macOS / Linux (no ROS 2 needed) | Batch CoreML / Python inference on recorded `.mcap` files |
+
+<details>
+<summary><strong>1. ROS 2 Node (<code>sensor_msgs/msg/CompressedImage</code> + OpenCV / <code>image_transport</code>)</strong></summary>
+
+CamBridge publishes camera topics with **BEST_EFFORT** QoS by default (`ros2.qos_best_effort: true`). Subscribe with `qos_profile_sensor_data` (a `RELIABLE` subscriber will not receive messages):
+
+```python
+import cv2
+import numpy as np
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
+
+self.create_subscription(
+    CompressedImage,
+    "/cam/mac_host_cam_0/compressed",
+    self.on_image,
+    qos_profile_sensor_data,
+)
+
+def on_image(self, msg: CompressedImage) -> None:
+    bgr = cv2.imdecode(np.frombuffer(msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    # Process `bgr` (original capture timestamp is in `msg.header.stamp`)
+```
+
+If a downstream ROS 2 node requires raw `sensor_msgs/msg/Image`, decompress on the fly with `image_transport`:
+
+```bash
+ros2 run image_transport republish compressed raw --ros-args \
+  -r in/compressed:=/cam/mac_host_cam_0/compressed \
+  -r out:=/cam/mac_host_cam_0/image_raw
+```
+
+</details>
+
+<details>
+<summary><strong>2. macOS CoreML — Live via Zenoh (Lowest Latency, All Cameras)</strong></summary>
+
+Run natively on macOS (outside Docker) for full Apple Neural Engine / Metal GPU acceleration (`compute_units=ct.ComputeUnit.ALL`). Requires `transport.publish_full_stream: true`:
+
+```python
+import io
+import threading
+import coremltools as ct
+from PIL import Image
+
+from cambridge.protocol import decode_frame_packet
+from cambridge.transport import ZenohBus
+
+model = ct.models.MLModel("your_model.mlpackage", compute_units=ct.ComputeUnit.ALL)
+
+latest = {}
+ready = threading.Event()
+
+def on_frame(_key: str, payload: bytes) -> None:
+    frame = decode_frame_packet(payload)
+    latest[frame.camera_id] = frame  # drop older frames so inference stays real-time
+    ready.set()
+
+bus = ZenohBus(mode="client", connect=["tcp/<controller-host>:7447"])
+bus.open()
+# Subscribe to one camera, or bus.topics.all_camera_frames() for all cameras
+bus.subscribe(bus.topics.camera_frame("mac_robot_host", "mac_robot_host_cam_0"), on_frame)
+
+try:
+    while True:
+        ready.wait()
+        ready.clear()
+        for cam_id, frame in list(latest.items()):
+            img = Image.open(io.BytesIO(frame.data)).convert("RGB")
+            out = model.predict({"image": img.resize((640, 640))})
+            print(cam_id, frame.wall_ns, out)
+finally:
+    bus.close()
+```
+
+</details>
+
+<details>
+<summary><strong>3. macOS CoreML — Live via Web UI HTTP Snapshot</strong></summary>
+
+```python
+import io
+import urllib.request
+import coremltools as ct
+from PIL import Image
+
+model = ct.models.MLModel("your_model.mlpackage", compute_units=ct.ComputeUnit.ALL)
+raw = urllib.request.urlopen(
+    "http://<controller-host>:8090/api/cameras/mac_robot_host_cam_0/snapshot.jpg"
+).read()
+img = Image.open(io.BytesIO(raw)).convert("RGB")
+out = model.predict({"image": img.resize((640, 640))})
+```
+
+</details>
+
+<details>
+<summary><strong>4. macOS CoreML — Offline Batch Inference on Recorded <code>.mcap</code></strong></summary>
+
+Read recorded camera frames directly in Python on macOS without ROS 2 or Docker:
+
+```python
+import io
+import coremltools as ct
+from mcap.reader import make_reader
+from PIL import Image
+
+from cambridge.recorder import decode_compressed_image_cdr
+
+model = ct.models.MLModel("your_model.mlpackage", compute_units=ct.ComputeUnit.ALL)
+
+with open("recordings/<session_id>/<session_id>_merged.mcap", "rb") as f:
+    for _schema, _ch, msg in make_reader(f).iter_messages(
+        topics=["/cam/mac_robot_host_cam_0/compressed"]
+    ):
+        decoded = decode_compressed_image_cdr(msg.data)
+        img = Image.open(io.BytesIO(decoded.data)).convert("RGB")
+        out = model.predict({"image": img.resize((640, 640))})
+```
+
+</details>
 
 ---
 
