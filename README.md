@@ -7,7 +7,7 @@ Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchr
 - **ROS 2 & Docker ready:** Republishes cameras as `sensor_msgs/msg/CompressedImage` (+ optional `CameraInfo`) with original capture timestamps and records ROS 2 topics into the same `.mcap` + `metadata.yaml`.
 - **Resilient & inspectable:** Rolling segment auto-save, live disk monitoring with per-machine low-space auto-stop, truncated MCAP recovery (`cambridge clean`), parallel MCAP merging, multi-camera `.mp4` grid export with ROS 2 HUD, Web UI, and Textual TUI.
 
-**Contents:** [Quick Start](#quick-start) · [Workflows](#workflows) · [Post-Processing](#post-processing) · [Processing & Inference](#processing--inference) · [Configuration & Sync](#configuration--sync) · [CLI Reference](#cli-reference) · [Development](#development)
+**Contents:** [Quick Start](#quick-start) · [Network Architecture](#network-architecture) · [Workflows](#workflows) · [Post-Processing](#post-processing) · [Processing & Inference](#processing--inference) · [Configuration & Sync](#configuration--sync) · [CLI Reference](#cli-reference) · [Development](#development)
 
 ---
 
@@ -34,6 +34,14 @@ Open `http://127.0.0.1:8090`, click any feed for fullscreen (`←`/`→` to swit
 > **OS permissions:**
 > - **macOS:** Grant Camera permission to your terminal app in **System Settings → Privacy & Security → Camera**.
 > - **Linux:** Add your user to the `video` group (`sudo usermod -aG video "$USER"`), then log out and back in.
+
+---
+
+## Network Architecture
+
+How a 2-PC camera setup, the ROS 2 Docker stack, external SSD storage, and native macOS CoreML clients connect over LAN:
+
+![CamBridge — 2-PC & ROS 2 Docker Network Architecture](docs/network-architecture.png)
 
 ---
 
