@@ -5,7 +5,7 @@ Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchr
 - **Zero-decode native capture:** AVFoundation (`uniqueID` + hardware PTS + VideoToolbox H.264) on macOS; V4L2 (`/dev/v4l/by-id` & `/dev/v4l/by-path` + kernel timestamps) on Linux.
 - **Multi-PC sync over LAN:** Split cameras across machines over **Eclipse Zenoh** TCP (`:7447`) with 2-phase `Prepare → Start(barrier) → Stop` and automatic `.mcap` merge.
 - **ROS 2 & Docker ready:** Republishes cameras as `sensor_msgs/msg/CompressedImage` (+ optional `CameraInfo`) with original capture timestamps and records ROS 2 topics into the same `.mcap` + `metadata.yaml`.
-- **Resilient & inspectable:** Rolling segment auto-save, truncated MCAP recovery (`cambridge clean`), parallel MCAP merging, multi-camera `.mp4` grid export with ROS 2 HUD, Web UI, and Textual TUI.
+- **Resilient & inspectable:** Rolling segment auto-save, live disk monitoring with per-machine low-space auto-stop, truncated MCAP recovery (`cambridge clean`), parallel MCAP merging, multi-camera `.mp4` grid export with ROS 2 HUD, Web UI, and Textual TUI.
 
 **Contents:** [Quick Start](#quick-start) · [Workflows](#workflows) · [Post-Processing](#post-processing) · [Processing & Inference](#processing--inference) · [Configuration & Sync](#configuration--sync) · [CLI Reference](#cli-reference) · [Development](#development)
 
@@ -16,7 +16,7 @@ Cross-platform (**macOS + Linux**) distributed multi-camera and **ROS 2** synchr
 Requires Python 3.11–3.13 and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-git clone <your-repo-url> CamBridge
+git clone https://github.com/Leung-Kam-Ho/CamBridge.git
 cd CamBridge
 uv sync --extra dev
 
@@ -30,6 +30,7 @@ uv run cambridge run -c configs/cambridge.yaml --port 8090
 
 Open `http://127.0.0.1:8090`, click any feed for fullscreen (`←`/`→` to switch), and press **`R`** to start/stop recording.
 
+> [!NOTE]
 > **OS permissions:**
 > - **macOS:** Grant Camera permission to your terminal app in **System Settings → Privacy & Security → Camera**.
 > - **Linux:** Add your user to the `video` group (`sudo usermod -aG video "$USER"`), then log out and back in.
@@ -274,7 +275,7 @@ Keep `pixel_format: mjpeg` for live CV/ML processing—each frame is an independ
 <details>
 <summary><strong>1. ROS 2 Node (<code>sensor_msgs/msg/CompressedImage</code> + OpenCV / <code>image_transport</code>)</strong></summary>
 
-CamBridge publishes camera topics with **BEST_EFFORT** QoS by default (`ros2.qos_best_effort: true`). Subscribe with `qos_profile_sensor_data` (a `RELIABLE` subscriber will not receive messages):
+CamBridge publishes camera topics with **BEST_EFFORT** QoS by default (`ros2.qos_best_effort: true`). Subscribe with `qos_profile_sensor_data` (or set `ros2.qos_best_effort: false` in YAML to publish as `RELIABLE`, which matches both `RELIABLE` and `BEST_EFFORT` subscribers):
 
 ```python
 import cv2
@@ -334,7 +335,7 @@ def on_frame(_key: str, payload: bytes) -> None:
 bus = ZenohBus(mode="client", connect=["tcp/<controller-host>:7447"])
 bus.open()
 # Subscribe to one camera, or bus.topics.all_camera_frames() for all cameras
-bus.subscribe(bus.topics.camera_frame("mac_robot_host", "mac_robot_host_cam_0"), on_frame)
+bus.subscribe(bus.topics.camera_frame("mac_host", "mac_host_cam_0"), on_frame)
 
 try:
     while True:
@@ -361,7 +362,7 @@ from PIL import Image
 
 model = ct.models.MLModel("your_model.mlpackage", compute_units=ct.ComputeUnit.ALL)
 raw = urllib.request.urlopen(
-    "http://<controller-host>:8090/api/cameras/mac_robot_host_cam_0/snapshot.jpg"
+    "http://<controller-host>:8090/api/cameras/mac_host_cam_0/snapshot.jpg"
 ).read()
 img = Image.open(io.BytesIO(raw)).convert("RGB")
 out = model.predict({"image": img.resize((640, 640))})
@@ -386,7 +387,7 @@ model = ct.models.MLModel("your_model.mlpackage", compute_units=ct.ComputeUnit.A
 
 with open("recordings/<session_id>/<session_id>_merged.mcap", "rb") as f:
     for _schema, _ch, msg in make_reader(f).iter_messages(
-        topics=["/cam/mac_robot_host_cam_0/compressed"]
+        topics=["/cam/mac_host_cam_0/compressed"]
     ):
         decoded = decode_compressed_image_cdr(msg.data)
         img = Image.open(io.BytesIO(decoded.data)).convert("RGB")
