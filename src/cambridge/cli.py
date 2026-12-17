@@ -40,7 +40,7 @@ from cambridge.config import (
 )
 from cambridge.controller import DistributedAgent, LocalAgent, MultiHostOrchestrator
 from cambridge.exporter import export_mcap_to_mp4
-from cambridge.recorder import expand_mcap_inputs, merge_mcap_files
+from cambridge.recorder import clean_mcap_files, expand_mcap_inputs, merge_mcap_files
 from cambridge.ros2 import MockROS2Runtime, ROS2BridgeAgent
 from cambridge.ui import CamBridgeTUI, create_app
 
@@ -391,6 +391,11 @@ def merge(
         "--temp-dir",
         help="Directory for temporary parallel chunk files (safe on exFAT external drives).",
     ),
+    skip_corrupted: bool = typer.Option(
+        False,
+        "--skip-corrupted",
+        help="Skip empty or corrupted/truncated MCAP files instead of aborting the merge.",
+    ),
 ) -> None:
     """Merge multiple MCAP files (or all .mcap files in folder(s), sorted by name)."""
     resolved_inputs = expand_mcap_inputs(list(inputs), exclude=output)
@@ -438,17 +443,90 @@ def merge(
                 temp_dir=temp_dir,
                 on_progress=_on_merge_progress,
                 on_write_progress=_on_write_progress,
+                skip_corrupted=skip_corrupted,
             )
         except RuntimeError as exc:
             progress.stop()
             console.print(f"[bold red]Merge failed:[/bold red] {exc}")
+            if not skip_corrupted:
+                console.print(
+                    "[dim]Tip: run 'cambridge clean <folder>' to recover/remove broken files, "
+                    "or pass '--skip-corrupted'.[/dim]"
+                )
             raise typer.Exit(code=1) from None
+    skipped = summary.get("skipped_files") or []
+    if skipped:
+        console.print(f"[yellow]Skipped {len(skipped)} corrupted/empty MCAP file(s):[/yellow]")
+        for item in skipped:
+            console.print(f"  - {item['path']} ({item['status']}: {item['error']})")
     console.print(
         f"[green]Merged[/green] {summary['total_messages']} messages into {summary['output_path']} "
         f"(workers={summary['workers']})"
     )
     for topic, count in summary["topic_counts"].items():
         console.print(f"  {topic}: {count} messages")
+
+
+@app.command()
+def clean(
+    inputs: list[Path] = typer.Argument(
+        ..., help="Input .mcap file(s) or folder(s) to scan and clean."
+    ),
+    recover: bool = typer.Option(
+        True,
+        "--recover/--no-recover",
+        help="Attempt to repair truncated MCAP files in-place if valid messages can be salvaged.",
+    ),
+    delete: bool = typer.Option(
+        True,
+        "--delete/--no-delete",
+        help="Delete empty (0-byte) or unrecoverable MCAP files.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview what would be repaired or deleted without modifying any files.",
+    ),
+    compression: str = typer.Option(
+        "none", "--compression", help="Compression for repaired MCAP files: none, lz4, or zstd."
+    ),
+) -> None:
+    """Scan MCAP recordings to repair truncated segments and remove empty/unrecoverable files."""
+    resolved_inputs = expand_mcap_inputs(list(inputs))
+    if not resolved_inputs:
+        raise typer.BadParameter("No input .mcap files found in the given paths.")
+
+    report = clean_mcap_files(
+        resolved_inputs,
+        recover=recover,
+        delete_unrecoverable=delete,
+        dry_run=dry_run,
+        compression=compression,
+    )
+    prefix = "[DRY RUN] " if dry_run else ""
+    console.print(
+        f"{prefix}Scanned [bold]{report['total_scanned']}[/bold] MCAP file(s): "
+        f"[green]{report['valid_count']} valid[/green], "
+        f"[cyan]{len(report['repaired'])} repaired[/cyan], "
+        f"[yellow]{len(report['deleted'])} deleted[/yellow], "
+        f"[red]{len(report['unrecoverable'])} unrecoverable[/red]"
+    )
+    for item in report["repaired"]:
+        verb = "Would recover" if dry_run else "Recovered"
+        console.print(
+            f"  [cyan]{verb}[/cyan] {item['path']} ({item['messages']} messages salvaged)"
+        )
+    for item in report["deleted"]:
+        verb = "Would delete" if dry_run else "Deleted"
+        console.print(
+            f"  [yellow]{verb}[/yellow] {item['path']} "
+            f"({item['size_bytes']} bytes; {item['reason']})"
+        )
+    for item in report["unrecoverable"]:
+        console.print(
+            f"  [red]Unrecoverable[/red] {item['path']} "
+            f"({item['size_bytes']} bytes; {item['reason']})"
+        )
 
 
 @app.command()

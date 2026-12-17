@@ -17,10 +17,13 @@ from cambridge.protocol import CapturedFrame
 from cambridge.recorder import (
     ROS2_COMPRESSED_IMAGE_SCHEMA_NAME,
     McapCameraWriter,
+    clean_mcap_files,
     decode_compressed_image_cdr,
     encode_compressed_image_cdr,
     expand_mcap_inputs,
+    inspect_mcap_health,
     merge_mcap_files,
+    recover_mcap_file,
 )
 
 
@@ -528,3 +531,94 @@ def test_merge_reports_exact_corrupted_mcap_filename(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match=r"bad_truncated_seg0008\.mcap"):
         merge_mcap_files([good, bad], out)
+
+
+def test_clean_recover_and_skip_corrupted_mcap(tmp_path: Path) -> None:
+    """Truncated multi-chunk MCAP is recoverable, empty/header-only files are cleaned or skipped."""
+    good = tmp_path / "seg0000.mcap"
+    truncated_salvageable = tmp_path / "seg0001.mcap"
+    header_only = tmp_path / "seg0002.mcap"
+    zero_bytes = tmp_path / "seg0003.mcap"
+
+    base_ns = 1_735_300_000_000_000_000
+
+    # Write a valid 10-message MCAP
+    with good.open("wb") as f:
+        w = Writer(f, chunk_size=1024, compression=CompressionType.NONE)
+        w.start(profile="ros2", library="test")
+        sid = w.register_schema("std_msgs/msg/String", "ros2msg", b"string data\n")
+        cid = w.register_channel("/cam/0", "cdr", sid, metadata={"camera_id": "cam_0"})
+        for i in range(10):
+            ts = base_ns + i * 10_000_000
+            w.add_message(cid, log_time=ts, data=(b"x" * 200), publish_time=ts, sequence=i)
+        w.finish()
+
+    # Build a multi-chunk MCAP and truncate its last 20% (removes footer + tail chunk)
+    full_multi = tmp_path / "_full_multi.mcap"
+    with full_multi.open("wb") as f:
+        w = Writer(f, chunk_size=512, compression=CompressionType.NONE)
+        w.start(profile="ros2", library="test")
+        sid = w.register_schema("std_msgs/msg/String", "ros2msg", b"string data\n")
+        cid = w.register_channel("/cam/0", "cdr", sid, metadata={"camera_id": "cam_0"})
+        for i in range(10, 40):
+            ts = base_ns + i * 10_000_000
+            w.add_message(cid, log_time=ts, data=(b"y" * 200), publish_time=ts, sequence=i)
+        w.finish()
+    raw_multi = full_multi.read_bytes()
+    full_multi.unlink()
+    truncated_salvageable.write_bytes(raw_multi[: int(len(raw_multi) * 0.75)])
+
+    # Header-only truncated file (no complete messages) + 0-byte file
+    header_only.write_bytes(raw_multi[:64])
+    zero_bytes.write_bytes(b"")
+
+    assert inspect_mcap_health(good).status == "valid"
+    assert inspect_mcap_health(truncated_salvageable).status == "corrupted"
+    assert inspect_mcap_health(header_only).status == "corrupted"
+    assert inspect_mcap_health(zero_bytes).status == "empty"
+
+    # 1) merge with skip_corrupted=True skips all 3 broken files and succeeds on good
+    merged_skip = tmp_path / "merged_skip.mcap"
+    res = merge_mcap_files(
+        [good, truncated_salvageable, header_only, zero_bytes],
+        merged_skip,
+        skip_corrupted=True,
+    )
+    assert res["total_messages"] == 10
+    assert len(res["skipped_files"]) == 3
+    merged_skip.unlink()
+
+    # 2) dry_run clean previews recovery + deletions without modifying files
+    dry_report = clean_mcap_files([tmp_path], recover=True, delete_unrecoverable=True, dry_run=True)
+    assert dry_report["valid_count"] == 1
+    assert len(dry_report["repaired"]) == 1
+    assert dry_report["repaired"][0]["messages"] > 0
+    assert len(dry_report["deleted"]) == 2
+    assert header_only.exists() and zero_bytes.exists()
+    assert inspect_mcap_health(truncated_salvageable).status == "corrupted"
+
+    # 3) real clean repairs truncated_salvageable in-place and deletes header_only + zero_bytes
+    real_report = clean_mcap_files(
+        [tmp_path], recover=True, delete_unrecoverable=True, dry_run=False
+    )
+    assert real_report["valid_count"] == 1
+    assert len(real_report["repaired"]) == 1
+    recovered_count = real_report["repaired"][0]["messages"]
+    assert recovered_count > 0
+    assert len(real_report["deleted"]) == 2
+    assert not header_only.exists()
+    assert not zero_bytes.exists()
+    assert inspect_mcap_health(truncated_salvageable).status == "valid"
+
+    # 4) recover_mcap_file on an empty file returns 0 and leaves no temp leftovers
+    empty2 = tmp_path / "empty2.mcap"
+    empty2.write_bytes(b"")
+    assert recover_mcap_file(empty2) == 0
+    empty2.unlink()
+
+    # 5) merging the cleaned folder now succeeds cleanly with all valid + recovered messages
+    merged_clean = tmp_path / "merged_clean.mcap"
+    clean_inputs = expand_mcap_inputs([tmp_path], exclude=merged_clean)
+    res2 = merge_mcap_files(clean_inputs, merged_clean)
+    assert res2["total_messages"] == 10 + recovered_count
+    assert len(_read_all_messages_strict(merged_clean)) == 10 + recovered_count

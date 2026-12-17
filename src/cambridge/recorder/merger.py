@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcap.data_stream import RecordBuilder
 from mcap.exceptions import UnsupportedCompressionError
@@ -33,6 +33,7 @@ from mcap.records import (
     DataEnd,
     Footer,
     Header,
+    Message,
     MessageIndex,
     Metadata,
     MetadataIndex,
@@ -40,6 +41,7 @@ from mcap.records import (
     Statistics,
     SummaryOffset,
 )
+from mcap.stream_reader import StreamReader
 from mcap.writer import MCAP0_MAGIC, CompressionType, Writer
 
 from cambridge.recorder.ros2_metadata import write_ros2_bag_metadata
@@ -92,6 +94,258 @@ def expand_mcap_inputs(
                 found.append(c)
 
     return sorted(found, key=lambda x: x.name)
+
+
+@dataclass(slots=True)
+class McapHealth:
+    """Health inspection result for a single MCAP file."""
+
+    path: Path
+    size_bytes: int
+    status: Literal["valid", "empty", "corrupted"]
+    message_count: int = 0
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "size_bytes": self.size_bytes,
+            "status": self.status,
+            "message_count": self.message_count,
+            "error": self.error,
+        }
+
+
+def inspect_mcap_health(path: str | Path) -> McapHealth:
+    """Quickly verify whether an MCAP file is valid, empty, or truncated/corrupted."""
+    p = Path(path)
+    try:
+        size_bytes = p.stat().st_size
+    except OSError as exc:
+        return McapHealth(
+            path=p,
+            size_bytes=0,
+            status="corrupted",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+    if size_bytes == 0:
+        return McapHealth(
+            path=p,
+            size_bytes=0,
+            status="empty",
+            error="Empty file (0 bytes)",
+        )
+
+    try:
+        with p.open("rb") as f:
+            reader = make_reader(f)
+            reader.get_header()
+            summary = reader.get_summary()
+    except Exception as exc:
+        return McapHealth(
+            path=p,
+            size_bytes=size_bytes,
+            status="corrupted",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+    if summary is None or summary.statistics is None:
+        return McapHealth(
+            path=p,
+            size_bytes=size_bytes,
+            status="corrupted",
+            error="Missing MCAP summary/footer (likely truncated)",
+        )
+
+    return McapHealth(
+        path=p,
+        size_bytes=size_bytes,
+        status="valid",
+        message_count=int(summary.statistics.message_count),
+    )
+
+
+def _count_recoverable_messages(src_path: Path) -> int:
+    """Read-only pass to count intact messages recoverable from a truncated MCAP."""
+    channel_ids: set[int] = set()
+    count = 0
+    try:
+        with src_path.open("rb") as f:
+            sr = StreamReader(f, validate_crcs=True)
+            for rec in sr.records:
+                if isinstance(rec, Channel):
+                    channel_ids.add(rec.id)
+                elif isinstance(rec, Message) and rec.channel_id in channel_ids:
+                    count += 1
+    except Exception:
+        pass
+    return count
+
+
+def recover_mcap_file(
+    src_path: str | Path,
+    dst_path: str | Path | None = None,
+    *,
+    compression: str = "none",
+    chunk_size: int = 1024 * 1024,
+) -> int:
+    """Salvage intact messages from a truncated/unfinalized MCAP into a valid MCAP file.
+
+    When `dst_path` is None, atomically replaces `src_path` in-place if at least one
+    message was recovered. Returns the number of messages recovered (0 means `dst_path`
+    was not written and `src_path` was left untouched).
+    """
+    src = Path(src_path)
+    target = Path(dst_path) if dst_path is not None else src
+    target.parent.mkdir(parents=True, exist_ok=True)
+    comp_type = _validate_compression(compression)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}_recover_",
+        suffix=".mcap.tmp",
+        dir=str(target.parent),
+    )
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+
+    recovered_messages = 0
+    started = False
+    schema_id_map: dict[int, int] = {}
+    channel_id_map: dict[int, int] = {}
+
+    try:
+        with src.open("rb") as in_f, tmp_path.open("wb") as out_f:
+            writer = Writer(out_f, chunk_size=chunk_size, compression=comp_type)
+            sr = StreamReader(in_f, validate_crcs=True)
+
+            def _ensure_started(profile: str = "ros2", library: str = _MERGER_LIBRARY) -> None:
+                nonlocal started
+                if not started:
+                    writer.start(profile=profile, library=library)
+                    started = True
+
+            try:
+                for rec in sr.records:
+                    if isinstance(rec, Header):
+                        _ensure_started(
+                            profile=rec.profile or "ros2",
+                            library=rec.library or _MERGER_LIBRARY,
+                        )
+                    elif isinstance(rec, Schema):
+                        _ensure_started()
+                        if rec.id not in schema_id_map:
+                            schema_id_map[rec.id] = writer.register_schema(
+                                name=rec.name,
+                                encoding=rec.encoding,
+                                data=rec.data,
+                            )
+                    elif isinstance(rec, Channel):
+                        _ensure_started()
+                        if rec.id not in channel_id_map:
+                            out_schema_id = (
+                                schema_id_map.get(rec.schema_id, 0) if rec.schema_id != 0 else 0
+                            )
+                            channel_id_map[rec.id] = writer.register_channel(
+                                schema_id=out_schema_id,
+                                topic=rec.topic,
+                                message_encoding=rec.message_encoding,
+                                metadata=dict(rec.metadata),
+                            )
+                    elif isinstance(rec, Metadata):
+                        _ensure_started()
+                        writer.add_metadata(name=rec.name, data=dict(rec.metadata))
+                    elif isinstance(rec, Message):
+                        out_chan_id = channel_id_map.get(rec.channel_id)
+                        if out_chan_id is not None:
+                            writer.add_message(
+                                channel_id=out_chan_id,
+                                log_time=rec.log_time,
+                                data=rec.data,
+                                publish_time=rec.publish_time,
+                                sequence=rec.sequence,
+                            )
+                            recovered_messages += 1
+            except Exception:
+                # Truncated tail, EOF, CRC error, or invalid record length: stop salvaging here.
+                pass
+
+            if started and recovered_messages > 0:
+                writer.finish()
+
+        if recovered_messages == 0:
+            tmp_path.unlink(missing_ok=True)
+            return 0
+
+        health = inspect_mcap_health(tmp_path)
+        if health.status != "valid":
+            tmp_path.unlink(missing_ok=True)
+            return 0
+
+        os.replace(tmp_path, target)
+        return recovered_messages
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def clean_mcap_files(
+    inputs: list[str | Path],
+    *,
+    recover: bool = True,
+    delete_unrecoverable: bool = True,
+    dry_run: bool = False,
+    compression: str = "none",
+) -> dict[str, object]:
+    """Scan MCAP inputs, optionally repairing truncated files and deleting unrecoverable ones."""
+    paths = expand_mcap_inputs(inputs)
+    valid_count = 0
+    repaired: list[dict[str, object]] = []
+    deleted: list[dict[str, object]] = []
+    unrecoverable: list[dict[str, object]] = []
+
+    for p in paths:
+        health = inspect_mcap_health(p)
+        if health.status == "valid":
+            valid_count += 1
+            continue
+
+        if health.status == "corrupted" and recover:
+            if dry_run:
+                recoverable = _count_recoverable_messages(p)
+            else:
+                recoverable = recover_mcap_file(p, compression=compression)
+            if recoverable > 0:
+                repaired.append(
+                    {
+                        "path": str(p),
+                        "messages": recoverable,
+                        "original_size_bytes": health.size_bytes,
+                    }
+                )
+                continue
+
+        entry = {
+            "path": str(p),
+            "status": health.status,
+            "size_bytes": health.size_bytes,
+            "reason": health.error or health.status,
+        }
+        if delete_unrecoverable:
+            if not dry_run:
+                p.unlink(missing_ok=True)
+            deleted.append(entry)
+        else:
+            unrecoverable.append(entry)
+
+    return {
+        "total_scanned": len(paths),
+        "valid_count": valid_count,
+        "repaired": repaired,
+        "deleted": deleted,
+        "unrecoverable": unrecoverable,
+        "dry_run": dry_run,
+    }
 
 
 def _validate_compression(compression: str) -> CompressionType:
@@ -912,6 +1166,7 @@ def merge_mcap_files(
     workers: int | None = None,
     chunk_size: int = 1024 * 1024,
     temp_dir: str | Path | None = None,
+    skip_corrupted: bool = False,
 ) -> dict[str, object]:
     """Merge multiple MCAP files into one time-sorted ROS 2 MCAP file.
 
@@ -931,23 +1186,47 @@ def merge_mcap_files(
         workers: Number of parallel worker processes (default: auto up to 8 CPU cores;
             pass 1 to force single-process merge).
         chunk_size: Target uncompressed MCAP chunk size in bytes (default: 1 MiB).
+        skip_corrupted: When True, pre-check inputs and skip empty or corrupted/truncated
+            MCAP files instead of aborting the merge.
     """
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     offsets = time_offsets_ns or {}
     _validate_compression(compression)
 
+    skipped_files: list[dict[str, object]] = []
+    effective_inputs: list[str | Path] = list(input_paths)
+    if skip_corrupted and effective_inputs:
+        valid_inputs: list[str | Path] = []
+        for raw in effective_inputs:
+            health = inspect_mcap_health(raw)
+            if health.status == "valid":
+                valid_inputs.append(raw)
+            else:
+                skipped_files.append(health.to_dict())
+        if not valid_inputs:
+            raise RuntimeError(
+                f"No valid MCAP files left to merge ({len(skipped_files)} file(s) skipped)."
+            )
+        effective_inputs = valid_inputs
+
     default_workers = min(8, max(1, os.cpu_count() or 1))
     num_workers = max(1, workers if workers is not None else default_workers)
 
-    if num_workers == 1 or not input_paths:
-        return _merge_single_process(
-            input_paths=input_paths,
-            out=out,
-            offsets=offsets,
-            compression=compression,
-            chunk_size=chunk_size,
-            on_progress=on_progress,
+    def _finish(result: dict[str, object]) -> dict[str, object]:
+        result["skipped_files"] = skipped_files
+        return result
+
+    if num_workers == 1 or not effective_inputs:
+        return _finish(
+            _merge_single_process(
+                input_paths=effective_inputs,
+                out=out,
+                offsets=offsets,
+                compression=compression,
+                chunk_size=chunk_size,
+                on_progress=on_progress,
+            )
         )
 
     (
@@ -959,7 +1238,7 @@ def merge_mcap_files(
         total_uncompressed_bytes,
         global_start_ns,
         global_end_ns,
-    ) = _prescan_inputs(input_paths, offsets)
+    ) = _prescan_inputs(effective_inputs, offsets)
 
     if (
         not can_parallel
@@ -968,13 +1247,15 @@ def merge_mcap_files(
         or global_start_ns is None
         or global_end_ns is None
     ):
-        return _merge_single_process(
-            input_paths=input_paths,
-            out=out,
-            offsets=offsets,
-            compression=compression,
-            chunk_size=chunk_size,
-            on_progress=on_progress,
+        return _finish(
+            _merge_single_process(
+                input_paths=effective_inputs,
+                out=out,
+                offsets=offsets,
+                compression=compression,
+                chunk_size=chunk_size,
+                on_progress=on_progress,
+            )
         )
 
     # In auto mode (workers=None), only engage multiprocessing when CPU work outweighs
@@ -986,24 +1267,28 @@ def merge_mcap_files(
             and (total_expected >= 100_000 or total_uncompressed_bytes >= 512 * 1024 * 1024)
         )
         if not enough_work:
-            return _merge_single_process(
-                input_paths=input_paths,
+            return _finish(
+                _merge_single_process(
+                    input_paths=effective_inputs,
+                    out=out,
+                    offsets=offsets,
+                    compression=compression,
+                    chunk_size=chunk_size,
+                    on_progress=on_progress,
+                )
+            )
+
+    splits = _compute_time_splits(scans, global_start_ns, global_end_ns, num_workers)
+    if not splits:
+        return _finish(
+            _merge_single_process(
+                input_paths=effective_inputs,
                 out=out,
                 offsets=offsets,
                 compression=compression,
                 chunk_size=chunk_size,
                 on_progress=on_progress,
             )
-
-    splits = _compute_time_splits(scans, global_start_ns, global_end_ns, num_workers)
-    if not splits:
-        return _merge_single_process(
-            input_paths=input_paths,
-            out=out,
-            offsets=offsets,
-            compression=compression,
-            chunk_size=chunk_size,
-            on_progress=on_progress,
         )
 
     bounds: list[int | None] = [None, *splits, None]
@@ -1048,13 +1333,15 @@ def merge_mcap_files(
             )
 
         if len(jobs) <= 1:
-            return _merge_single_process(
-                input_paths=input_paths,
-                out=out,
-                offsets=offsets,
-                compression=compression,
-                chunk_size=chunk_size,
-                on_progress=on_progress,
+            return _finish(
+                _merge_single_process(
+                    input_paths=effective_inputs,
+                    out=out,
+                    offsets=offsets,
+                    compression=compression,
+                    chunk_size=chunk_size,
+                    on_progress=on_progress,
+                )
             )
 
         actual_workers = min(num_workers, len(jobs))
@@ -1106,7 +1393,7 @@ def merge_mcap_files(
 
         total_messages, topic_counts = _stitch_merged_mcap(
             output_path=out,
-            input_paths=input_paths,
+            input_paths=effective_inputs,
             schemas=global_schemas,
             channels=global_channels,
             slice_results=slice_results,
@@ -1119,10 +1406,12 @@ def merge_mcap_files(
         on_progress(total_messages, max(total_expected, total_messages))
 
     metadata_path = write_ros2_bag_metadata(out)
-    return {
-        "output_path": str(out),
-        "metadata_path": str(metadata_path),
-        "total_messages": total_messages,
-        "topic_counts": topic_counts,
-        "workers": actual_workers,
-    }
+    return _finish(
+        {
+            "output_path": str(out),
+            "metadata_path": str(metadata_path),
+            "total_messages": total_messages,
+            "topic_counts": topic_counts,
+            "workers": actual_workers,
+        }
+    )
