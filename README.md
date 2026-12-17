@@ -253,12 +253,15 @@ def on_image(self, msg: CompressedImage) -> None:
     # Process `bgr` (original capture timestamp is in `msg.header.stamp`)
 ```
 
-If a downstream ROS 2 node requires raw `sensor_msgs/msg/Image`, decompress on the fly with `image_transport`:
+If a downstream ROS 2 node (such as RViz2's `Image` display in Jazzy) requires raw `sensor_msgs/msg/Image`, decompress on the fly with `image_transport`:
 
 ```bash
-ros2 run image_transport republish compressed raw --ros-args \
+ros2 run image_transport republish --ros-args \
+  -p in_transport:=compressed \
+  -p out_transport:=raw \
   -r in/compressed:=/cam/mac_host_cam_0/compressed \
-  -r out:=/cam/mac_host_cam_0/image_raw
+  -r out:=/cam/mac_host_cam_0 \
+  -p qos_overrides./cam/mac_host_cam_0/compressed.subscription.reliability:=best_effort
 ```
 
 </details>
