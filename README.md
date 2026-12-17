@@ -65,7 +65,10 @@ Each machine only needs its own camera entries in its config file.
 2. **Remote camera machine (connects over unicast Zenoh TCP):**
    ```bash
    uv run cambridge init-config -o configs/pc2.yaml --machine-id pc2 --mode distributed
+
+   # Pass --connect explicitly, or omit it when ZENOH_CONNECT is set in .env:
    uv run cambridge agent -c configs/pc2.yaml -m pc2 --connect tcp/<controller-host>:7447
+   uv run cambridge agent -c configs/pc2.yaml -m pc2
    ```
    - Add `--full-stream` to also republish this machine's cameras into ROS 2.
    - On macOS, `.local` mDNS hostnames automatically prefer IPv4 over link-local IPv6.
@@ -76,10 +79,13 @@ Each machine only needs its own camera entries in its config file.
 
 On macOS, cameras capture natively on the host while ROS 2 runs in Docker and connects via Zenoh (`tcp/host.docker.internal:7447`).
 
-1. **Generate a ROS 2-enabled config** inside `configs/` (auto-mounted at `/workspace/configs`):
+1. **Generate a ROS 2-enabled config** inside `configs/` (auto-mounted at `/workspace/configs`) and configure `.env`:
    ```bash
    uv run cambridge init-config -o configs/cambridge.yaml --machine-id mac_host --ros2 \
      --ros2-topic /joint_states --ros2-topic /imu/data --ros2-topic /tf
+
+   cp .env.example .env
+   # Set CAMBRIDGE_STORAGE_DIR, CAMBRIDGE_CONFIG, and ZENOH_CONNECT in .env
    ```
 2. **Start the host controller:**
    ```bash
@@ -87,18 +93,17 @@ On macOS, cameras capture natively on the host while ROS 2 runs in Docker and co
    ```
 3. **Start the ROS 2 bridge container** (defaults to ROS 2 Jazzy; set `ROS_DISTRO=humble` for Humble):
    ```bash
-   # macOS (pass `--env-file .env` if using .env for CAMBRIDGE_STORAGE_DIR / ZENOH_CONNECT)
-   CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
-     docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
+   # macOS (reads CAMBRIDGE_STORAGE_DIR, CAMBRIDGE_CONFIG, ZENOH_CONNECT from .env)
+   docker compose --env-file .env \
+     -f docker/docker-compose.yml -f docker/docker-compose.macos.yml up --build
 
    # Linux (host networking)
-   CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml \
-     docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
+   docker compose --env-file .env \
+     -f docker/docker-compose.yml -f docker/docker-compose.linux.yml up --build
 
    # Optional: test without Docker using the built-in mock ROS 2 runtime
    uv run cambridge ros2-bridge -c configs/macos_ros2_docker.yaml --connect tcp/127.0.0.1:7447 --mock-ros2
    ```
-   Set `ZENOH_CONNECT=tcp/<controller-host>:7447` if the controller runs on another machine.
 
 4. **Verify bridged topics:**
    ```bash
@@ -135,9 +140,9 @@ To record specific topics from an existing robot Docker Compose stack (e.g., `cl
    ```
 3. List only the topics you want under `ros2.topics` in your YAML config (see [configs/macos_ros2_docker_clp.yaml](configs/macos_ros2_docker_clp.yaml)) and launch with all three Compose files:
    ```bash
-   CAMBRIDGE_CONFIG=/workspace/configs/macos_ros2_docker_clp.yaml \
-     docker compose -f docker/docker-compose.yml -f docker/docker-compose.macos.yml \
-       -f docker/docker-compose.clp.yml up --build
+   docker compose --env-file .env \
+     -f docker/docker-compose.yml -f docker/docker-compose.macos.yml \
+     -f docker/docker-compose.clp.yml up --build
    ```
 4. **Custom ROS 2 message types:** Standard ROS 2 types (`std_msgs`, `sensor_msgs`, `geometry_msgs`, `tf2_msgs`) work out of the box. For custom interfaces, mount/copy the compiled `install/` workspace and `source` its `setup.bash` in `docker/entrypoint.sh`, or build the bridge image `FROM` your robot's ROS 2 image.
 
@@ -236,7 +241,25 @@ machines:
         calibration_file: configs/sample_calibration.yaml  # optional CameraInfo
 ```
 
-- **Storage via `.env`:** Copy [.env.example](.env.example) to `.env` and set `CAMBRIDGE_STORAGE_DIR=/path/to/recordings` to override `recording.output_dir`, `machines[*].storage_dir`, `ros2.storage_dir`, and the Docker volume mount in one place (precedence: CLI flags > shell env > `.env` > YAML).
+### `.env` Overrides (Storage & Zenoh)
+
+Copy [.env.example](.env.example) to `.env` to control recording storage and Zenoh endpoints in one place without editing YAML configs per machine or drive. Precedence: **CLI flags > shell env > `.env` > YAML**.
+
+```dotenv
+CAMBRIDGE_STORAGE_DIR=/Volumes/ExternalSSD/recording
+ZENOH_CONNECT=tcp/<controller-host>:7447
+CAMBRIDGE_CONFIG=/workspace/configs/cambridge.yaml
+```
+
+| Variable | Used By | Effect |
+| :--- | :--- | :--- |
+| `CAMBRIDGE_STORAGE_DIR` | Host + Docker | Overrides `recording.output_dir`, `machines[*].storage_dir`, `ros2.storage_dir`, and bind-mounts into `/workspace/recordings` in Docker. |
+| `ZENOH_CONNECT` | Host + Docker | Sets `transport.connect` (comma-separated for multiple endpoints), letting you omit `--connect` on `agent` and `ros2-bridge`. |
+| `CAMBRIDGE_ROS2_STORAGE_DIR` | Docker (auto-set) | Overrides `ros2.storage_dir` independently (defaults to `/workspace/recordings` inside Docker). |
+| `CAMBRIDGE_CONFIG` / `ROS_DOMAIN_ID` | Docker Compose | Config path inside `/workspace/configs` and ROS 2 domain ID when passing `--env-file .env`. |
+
+### YAML & Hardware Tips
+
 - **Persistent IDs:** Always use `AVCaptureDevice.uniqueID` on macOS or `/dev/v4l/by-id/...` on Linux. For 3+ identical Linux webcams sharing a serial, use `by_path_path` (`/dev/v4l/by-path/...`) from `uv run cambridge devices --json`.
 - **USB bandwidth:** Prefer `mjpeg` (~5–10 MB/s per 1080p@30fps camera), spread cameras across separate physical USB root hubs, and leave `watchdog.enabled: true` for automatic disconnect/stall recovery.
 - **Crash-safe rolling segments:** Set `recording.segment_duration_s: 60` (or `--segment-duration 60`) to periodically finalize `_seg0000.mcap`, `_seg0001.mcap`, etc.
@@ -262,8 +285,8 @@ CamBridge continuously probes inter-machine clock skew in the UI (Green `< 2 ms`
 | `cambridge run -c <cfg> [-p 8090] [--write-mp4] [-s 60]` | Single-machine capture + Web UI dashboard. |
 | `cambridge record -c <cfg> [-d 10] [--write-mp4]` | Headless CLI synchronized recording. |
 | `cambridge ctl -c <cfg> [-l <machine>] [-p 8090]` | Multi-PC Zenoh router + controller + Web UI. |
-| `cambridge agent -c <cfg> -m <machine> --connect tcp/<host>:7447` | Headless remote camera agent (`--full-stream` for live ROS 2). |
-| `cambridge ros2-bridge -c <cfg> --connect tcp/<host>:7447` | ROS 2 `CompressedImage` bridge, topic monitor, and bag recorder. |
+| `cambridge agent -c <cfg> -m <machine> [--connect tcp/<host>:7447]` | Headless remote camera agent (`--connect` optional if `ZENOH_CONNECT` is in `.env`; `--full-stream` for live ROS 2). |
+| `cambridge ros2-bridge -c <cfg> [--connect tcp/<host>:7447]` | ROS 2 `CompressedImage` bridge, topic monitor, and bag recorder (`--connect` optional if `ZENOH_CONNECT` is in `.env`). |
 | `cambridge tui [--url <url> \| -c <cfg>]` | Terminal TUI for SSH / headless monitoring & recording. |
 | `cambridge inspect <file.mcap>` | Show profile, duration, topics, schemas, and message counts. |
 | `cambridge clean <path...> [--dry-run] [--no-recover] [--no-delete]` | Recover truncated MCAPs in-place and delete empty/broken files. |

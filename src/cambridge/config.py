@@ -238,7 +238,7 @@ def load_config(
     """Load and validate a YAML configuration file, applying optional .env storage overrides.
 
     Precedence (highest to lowest):
-      1. Process environment variables (`CAMBRIDGE_STORAGE_DIR`, `CAMBRIDGE_ROS2_STORAGE_DIR`)
+      1. Process env vars (`CAMBRIDGE_STORAGE_DIR`, `CAMBRIDGE_ROS2_STORAGE_DIR`, `ZENOH_CONNECT`)
       2. `.env` file (beside config, repo root, or current working directory)
       3. Values in the YAML file
     """
@@ -250,25 +250,33 @@ def load_config(
     if apply_env_overrides:
         dotenv_vals = _discover_dotenv(cfg_path, env_file)
 
-        def _get_env(name: str) -> str | None:
+        def _get_env(name: str, *, expand_path: bool = False) -> str | None:
             val = os.environ.get(name)
             if val is None:
                 val = dotenv_vals.get(name)
             if val is None:
                 return None
             stripped = val.strip()
-            return os.path.expanduser(stripped) if stripped else None
+            if not stripped:
+                return None
+            return os.path.expanduser(stripped) if expand_path else stripped
 
-        storage_dir = _get_env("CAMBRIDGE_STORAGE_DIR")
+        storage_dir = _get_env("CAMBRIDGE_STORAGE_DIR", expand_path=True)
         if storage_dir:
             cfg.recording.output_dir = storage_dir
             cfg.ros2.storage_dir = storage_dir
             for machine in cfg.machines:
                 machine.storage_dir = storage_dir
 
-        ros2_storage_dir = _get_env("CAMBRIDGE_ROS2_STORAGE_DIR")
+        ros2_storage_dir = _get_env("CAMBRIDGE_ROS2_STORAGE_DIR", expand_path=True)
         if ros2_storage_dir:
             cfg.ros2.storage_dir = ros2_storage_dir
+
+        zenoh_connect = _get_env("ZENOH_CONNECT")
+        if zenoh_connect:
+            endpoints = [ep.strip() for ep in zenoh_connect.split(",") if ep.strip()]
+            if endpoints:
+                cfg.transport.connect = endpoints
 
     return cfg
 
