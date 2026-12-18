@@ -41,7 +41,7 @@ Open `http://127.0.0.1:8090`, click any feed for fullscreen (`←`/`→` to swit
 
 How a 2-PC camera setup, the ROS 2 Docker stack, external SSD storage, and native macOS CoreML clients connect over LAN:
 
-![CamBridge — 2-PC & ROS 2 Docker Network Architecture](docs/network-architecture.png)
+![CamBridge System Architecture: Distributed Multi-Camera Capture & ROS 2 Integration](docs/network-architecture.png)
 
 ---
 
